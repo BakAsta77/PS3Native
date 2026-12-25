@@ -22,6 +22,7 @@ import hashlib
 import json
 import platform
 import shutil
+import struct
 import sys
 from pathlib import Path
 
@@ -82,6 +83,92 @@ def inspect_game(profile: dict, game_dir: Path) -> list[dict]:
             entry["matches"] = entry["actual_sha256"] == executable["sha256"]
         results.append(entry)
     return results
+
+
+
+def _iso_directory_records(handle, extent: int, size: int):
+    handle.seek(extent * 2048)
+    data = handle.read(size)
+    offset = 0
+    while offset < len(data):
+        length = data[offset]
+        if length == 0:
+            offset = ((offset // 2048) + 1) * 2048
+            continue
+        record = data[offset:offset + length]
+        if len(record) < 34:
+            break
+        child_extent = struct.unpack_from('<I', record, 2)[0]
+        child_size = struct.unpack_from('<I', record, 10)[0]
+        flags = record[25]
+        name_length = record[32]
+        raw_name = record[33:33 + name_length]
+        if raw_name not in (b'\x00', b'\x01'):
+            name = raw_name.decode('ascii', errors='ignore').split(';', 1)[0]
+            yield name, child_extent, child_size, bool(flags & 2)
+        offset += length
+
+
+def inspect_iso(path: Path) -> dict:
+    """List a decrypted ISO9660 PS3 disc and hash key files without extracting it."""
+    files = {}
+    with path.open('rb') as handle:
+        handle.seek(16 * 2048)
+        pvd = handle.read(2048)
+        if len(pvd) < 2048 or pvd[1:6] != b'CD001':
+            raise ValueError('not an ISO9660 image with a primary volume descriptor')
+        root = pvd[156:190]
+        root_extent = struct.unpack_from('<I', root, 2)[0]
+        root_size = struct.unpack_from('<I', root, 10)[0]
+
+        def walk(extent, size, prefix=''):
+            for name, child_extent, child_size, is_dir in _iso_directory_records(handle, extent, size):
+                child_path = f'{prefix}{name}'
+                if is_dir:
+                    walk(child_extent, child_size, child_path + '/')
+                else:
+                    files[child_path] = {'extent': child_extent, 'size': child_size}
+
+        walk(root_extent, root_size)
+        result = {'iso': str(path), 'isoSize': path.stat().st_size, 'fileCount': len(files), 'files': {}}
+        for wanted in ('PS3_GAME/PARAM.SFO', 'PS3_GAME/USRDIR/EBOOT.BIN', 'PS3_GAME/ICON0.PNG'):
+            entry = files.get(wanted)
+            if not entry:
+                result['files'][wanted] = {'present': False}
+                continue
+            handle.seek(entry['extent'] * 2048)
+            remaining = entry['size']
+            digest = hashlib.sha256()
+            title_found = False
+            while remaining:
+                chunk = handle.read(min(1024 * 1024, remaining))
+                if not chunk:
+                    break
+                digest.update(chunk)
+                if b'BLES00758' in chunk:
+                    title_found = True
+                remaining -= len(chunk)
+            result['files'][wanted] = {
+                'present': True,
+                'size': entry['size'],
+                'sha256': digest.hexdigest(),
+                'containsBLES00758': title_found,
+            }
+        param = result['files'].get('PS3_GAME/PARAM.SFO', {})
+        eboot = result['files'].get('PS3_GAME/USRDIR/EBOOT.BIN', {})
+        result['detectedTitleId'] = 'BLES00758' if param.get('containsBLES00758') else None
+        result['readyForProfileHashing'] = bool(param.get('present') and eboot.get('present') and result['detectedTitleId'])
+        return result
+
+
+def command_inspect_iso(args: argparse.Namespace) -> int:
+    try:
+        result = inspect_iso(Path(args.iso))
+    except (OSError, ValueError) as exc:
+        print(f'ISO inspection failed: {exc}')
+        return 1
+    print(json.dumps(result, indent=2))
+    return 0 if result['readyForProfileHashing'] else 1
 
 
 def command_doctor(_args: argparse.Namespace) -> int:
@@ -189,6 +276,9 @@ def main(argv: list[str] | None = None) -> int:
     plan_parser.add_argument("--game-dir", required=True)
     plan_parser.add_argument("--out", required=True)
 
+    iso_parser = subparsers.add_parser("inspect-iso", help="verify a decrypted PS3 ISO")
+    iso_parser.add_argument("--iso", required=True)
+
     args = parser.parse_args(argv)
     if args.command == "doctor":
         return command_doctor(args)
@@ -196,6 +286,8 @@ def main(argv: list[str] | None = None) -> int:
         return command_inspect(args)
     if args.command == "plan":
         return command_plan(args)
+    if args.command == "inspect-iso":
+        return command_inspect_iso(args)
     return 2
 
 

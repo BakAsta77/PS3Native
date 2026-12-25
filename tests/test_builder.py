@@ -65,3 +65,52 @@ class BuilderTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def _record(name: bytes, extent: int, size: int, is_dir: bool) -> bytes:
+    length = 33 + len(name) + (0 if len(name) % 2 else 1)
+    record = bytearray(length)
+    record[0] = length
+    record[2:6] = extent.to_bytes(4, "little")
+    record[6:10] = extent.to_bytes(4, "big")
+    record[10:14] = size.to_bytes(4, "little")
+    record[14:18] = size.to_bytes(4, "big")
+    record[25] = 2 if is_dir else 0
+    record[32] = len(name)
+    record[33:33 + len(name)] = name
+    return bytes(record)
+
+
+class IsoInspectionTests(unittest.TestCase):
+    def test_inspect_iso_finds_bles00758_and_eboot(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            iso = Path(tmp) / "bakugan.iso"
+            image = bytearray(30 * 2048)
+            pvd = bytearray(2048)
+            pvd[0] = 1
+            pvd[1:6] = b"CD001"
+            pvd[156:190] = _record(b"\x00", 20, 2048, True).ljust(34, b"\x00")
+            image[16 * 2048:17 * 2048] = pvd
+            image[20 * 2048:20 * 2048 + 40] = _record(b"PS3_GAME", 21, 2048, True)
+            records = b"".join([
+                _record(b"PARAM.SFO;1", 24, 9, False),
+                _record(b"USRDIR", 22, 2048, True),
+            ])
+            image[21 * 2048:21 * 2048 + len(records)] = records
+            image[22 * 2048:22 * 2048 + 44] = _record(b"EBOOT.BIN;1", 25, 6, False)
+            image[24 * 2048:24 * 2048 + 9] = b"BLES00758"
+            image[25 * 2048:25 * 2048 + 6] = b"EBOOT!"
+            iso.write_bytes(image)
+
+            result = subprocess.run(
+                [sys.executable, str(BUILDER), "inspect-iso", "--iso", str(iso)],
+                check=False, capture_output=True, text=True,
+            )
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            data = json.loads(result.stdout)
+            self.assertEqual(data["detectedTitleId"], "BLES00758")
+            self.assertTrue(data["readyForProfileHashing"])
+            self.assertEqual(
+                data["files"]["PS3_GAME/USRDIR/EBOOT.BIN"]["sha256"],
+                hashlib.sha256(b"EBOOT!").hexdigest(),
+            )
