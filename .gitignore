@@ -1,0 +1,22 @@
+build/
+build-host/
+build-ios/
+Payload/
+*.ipa
+.DS_Store
+xcuserdata/
+DerivedData/
+
+# Never commit user-supplied or generated game material.
+*.iso
+*.pkg
+*.self
+*.sprx
+*.elf
+*.romfs
+romfs.img
+dev_hdd0/
+savedata/
+game/
+generated/
+lifted/
