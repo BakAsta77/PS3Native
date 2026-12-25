@@ -45,10 +45,31 @@ def load_profile(path: Path) -> dict:
     return json.loads(path.read_text(encoding="utf-8"))
 
 
+def resolve_game_path(game_dir: Path, profile_path: str) -> Path:
+    """Accept either a dump root or the PS3_GAME folder itself."""
+    candidate = game_dir / profile_path
+    if candidate.exists():
+        return candidate
+    if game_dir.name == "PS3_GAME" and profile_path.startswith("PS3_GAME/"):
+        return game_dir / profile_path.removeprefix("PS3_GAME/")
+    return candidate
+
+
+def inspect_title_id(game_dir: Path) -> str | None:
+    for candidate in (game_dir / "PS3_GAME" / "PARAM.SFO", game_dir / "PARAM.SFO"):
+        if candidate.is_file():
+            data = candidate.read_bytes()[:1024 * 1024]
+            for title_id in (b"BLES00758",):
+                if title_id in data:
+                    return title_id.decode()
+            return "unknown"
+    return None
+
+
 def inspect_game(profile: dict, game_dir: Path) -> list[dict]:
     results = []
     for executable in profile["executables"]:
-        candidate = game_dir / executable["path"]
+        candidate = resolve_game_path(game_dir, executable["path"])
         entry = {
             "path": executable["path"],
             "expected_sha256": executable["sha256"],
@@ -91,8 +112,10 @@ def command_doctor(_args: argparse.Namespace) -> int:
 def command_inspect(args: argparse.Namespace) -> int:
     profile = load_profile(Path(args.profile))
     results = inspect_game(profile, Path(args.game_dir))
-    print(json.dumps({"profile": profile, "executables": results}, indent=2))
-    return 0 if all(item["matches"] for item in results) else 1
+    detected_title_id = inspect_title_id(Path(args.game_dir))
+    print(json.dumps({"profile": profile, "detectedTitleId": detected_title_id, "executables": results}, indent=2))
+    title_matches = detected_title_id in (None, profile["titleId"])
+    return 0 if title_matches and all(item["matches"] for item in results) else 1
 
 
 def command_plan(args: argparse.Namespace) -> int:
@@ -114,6 +137,7 @@ def command_plan(args: argparse.Namespace) -> int:
         "appVersion": profile["appVersion"],
         "format": profile["format"],
         "profileStatus": profile["status"],
+        "detectedTitleId": inspect_title_id(game_dir),
         "executables": results,
         "stages": [
             "identify-and-verify-dump",
@@ -129,7 +153,7 @@ def command_plan(args: argparse.Namespace) -> int:
             "ipa": f"{title_id}-PS3Native.ipa",
             "data": "data/",
         },
-        "readyToCompile": all(item["matches"] for item in results),
+        "readyToCompile": inspect_title_id(game_dir) in (None, title_id) and all(item["matches"] for item in results),
     }
     (output / "build-manifest.json").write_text(
         json.dumps(manifest, indent=2) + "\n", encoding="utf-8"

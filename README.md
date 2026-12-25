@@ -40,6 +40,8 @@ iPhone
 
 Supported games are added slowly through exact title/region/version/hash profiles. Unknown executable hashes are rejected instead of guessing patches from another revision.
 
+First proof title: **Bakugan: Battle Brawlers BLES00758** (Europe). See `profiles/BLES00758.md`.
+
 ## Current state
 
 - Desktop builder CLI skeleton: `doctor`, `inspect`, and `plan`
