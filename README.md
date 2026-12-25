@@ -1,40 +1,72 @@
 # PS3Native
 
-Working name for Banana's shared PS3-to-iOS native engine.
+PS3Native is a **desktop engine/builder** for Windows, Linux, and macOS. It is not a standalone iOS library app.
 
-PS3Native is an engine-first project: one shared Cell runtime, LV2/PRX HLE layer, RSX-to-Metal graphics path, cinematic library/launcher, touch HUD, audio, input, saves, and diagnostics. Supported games are added slowly through exact per-title profiles and precompiled guest modules.
+The builder takes a user-supplied PS3 game and an exact supported profile, recompiles the game's PPU/SPU code ahead of time, links it with the shared PS3Native runtime and per-game iOS app template, and outputs:
 
-Phase 0 currently proves only the foundation:
+```text
+output/<TITLE_ID>/
+├── <TITLE_ID>-PS3Native.ipa
+├── data/
+│   ├── dev_hdd0/
+│   └── savedata/
+├── build-manifest.json
+└── INSTALL.txt
+```
 
-- Native C core with explicit big-endian guest-memory helpers
-- Synthetic PPU-style arithmetic
-- Synthetic SPU local-store DMA and mailbox transfer
-- SwiftUI iOS shell
-- Metal triangle/frame loop
-- Audio tone proof
-- Touch/controller input proof
-- Device, thermal, memory, and exportable log display
-- Game-profile schema and validator
-- Linux host tests and macOS unsigned-IPA CI
+Install the generated IPA on the iPhone, copy the matching `data` folder into the app's Documents folder, and launch the game.
 
-Phase 0 does **not** run a retail PS3 game yet.
+## Architecture
+
+```text
+Windows / Linux / macOS
+└── PS3Native builder
+    ├── identify game + verify exact hashes
+    ├── extract EBOOT / PRX / SPU images
+    ├── lift PPU PowerPC -> C/C++
+    ├── lift SPU programs -> C/C++
+    ├── apply exact game profile patches/settings
+    ├── compile ARM64 guest + shared runtime
+    ├── package per-game unsigned IPA
+    └── prepare external data folder
+
+iPhone
+└── Generated per-game app
+    ├── Cell runtime + LV2/PRX HLE
+    ├── RSX -> Metal
+    ├── touch HUD + controller + audio
+    └── reads data/ from Documents
+```
+
+Supported games are added slowly through exact title/region/version/hash profiles. Unknown executable hashes are rejected instead of guessing patches from another revision.
+
+## Current state
+
+- Desktop builder CLI skeleton: `doctor`, `inspect`, and `plan`
+- Exact profile validation and executable SHA-256 verification
+- IPA + data output layout and install manifest
+- Native C core proof for big-endian guest memory and synthetic PPU/SPU DMA/mailbox behavior
+- iOS app template kept under `templates/ios-app/` for generated per-game IPAs
+- Desktop CI matrix for Windows, Linux, and macOS builder tests
+
+Not implemented yet: real EBOOT/PRX extraction, PPU/SPU lifting integration, ARM64 guest compilation, and final IPA packaging. No retail PS3 game runs yet.
+
+## Builder commands
+
+```sh
+python3 builder/ps3native_builder.py doctor
+python3 builder/ps3native_builder.py inspect \
+  --profile profiles/synthetic-phase0.json \
+  --game-dir /path/to/game
+python3 builder/ps3native_builder.py plan \
+  --profile profiles/synthetic-phase0.json \
+  --game-dir /path/to/game \
+  --out output
+```
 
 ## Boundaries
 
 - No game dumps, game assets, firmware, keys, saves, or generated lifted game code in this repository.
-- Exact title ID, region, version, and executable hashes are required for every supported profile.
-- Finished native builds do not use JIT.
-- New native guest modules arrive through updated signed IPAs or a builder-produced IPA; unsigned native code is not downloaded into the app.
-
-## Local host test
-
-```sh
-cmake -S . -B build-host -DCMAKE_BUILD_TYPE=Release
-cmake --build build-host --parallel
-ctest --test-dir build-host --output-on-failure
-python3 tools/validate_profile.py profiles/synthetic-phase0.json
-```
-
-## iOS build
-
-CI builds an unsigned arm64 IPA on macOS. Signing must preserve the entitlements in `ios/PS3Native.entitlements` for later real-game profiles.
+- Finished generated apps do not use JIT.
+- The builder runs only on desktop; the iPhone only installs the generated IPA and data folder.
+- Signing must preserve extended-virtual-addressing and increased-memory-limit entitlements for real-game profiles.

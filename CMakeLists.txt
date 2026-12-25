@@ -12,10 +12,10 @@ if(CMAKE_SYSTEM_NAME STREQUAL "iOS")
     set(CMAKE_Swift_LANGUAGE_VERSION 5)
 
     add_executable(PS3Native MACOSX_BUNDLE
-        ios/PS3NativeApp.swift
-        ios/ContentView.swift
-        ios/MetalProofView.swift
-        ios/AudioProof.swift
+        templates/ios-app/PS3NativeApp.swift
+        templates/ios-app/ContentView.swift
+        templates/ios-app/MetalProofView.swift
+        templates/ios-app/AudioProof.swift
     )
     target_link_libraries(PS3Native PRIVATE
         psnative_core
@@ -26,7 +26,7 @@ if(CMAKE_SYSTEM_NAME STREQUAL "iOS")
         "-framework GameController"
     )
     set_target_properties(PS3Native PROPERTIES
-        MACOSX_BUNDLE_INFO_PLIST "${CMAKE_CURRENT_SOURCE_DIR}/ios/Info.plist"
+        MACOSX_BUNDLE_INFO_PLIST "${CMAKE_CURRENT_SOURCE_DIR}/templates/ios-app/Info.plist"
         XCODE_ATTRIBUTE_CODE_SIGNING_ALLOWED NO
         XCODE_ATTRIBUTE_PRODUCT_BUNDLE_IDENTIFIER "com.banana.ps3native.phase0"
         XCODE_ATTRIBUTE_TARGETED_DEVICE_FAMILY "1,2"

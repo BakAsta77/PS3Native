@@ -20,3 +20,6 @@ savedata/
 game/
 generated/
 lifted/
+
+__pycache__/
+output/
