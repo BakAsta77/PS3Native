@@ -1,0 +1,32 @@
+name: PS3Native Builder
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  builder:
+    name: Builder (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Builder doctor
+        run: python builder/ps3native_builder.py doctor
+      - name: Builder tests
+        run: python -m unittest tests.test_builder -v
+      - name: Validate synthetic profile
+        run: python tools/validate_profile.py profiles/synthetic-phase0.json
+      - name: Configure core tests
+        run: cmake -S . -B build-host -DCMAKE_BUILD_TYPE=Release
+      - name: Build core tests
+        run: cmake --build build-host --config Release --parallel
+      - name: Run core tests
+        run: ctest --test-dir build-host -C Release --output-on-failure
