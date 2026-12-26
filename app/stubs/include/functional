@@ -1,0 +1,66 @@
+// PS3Native stub: minimal <functional>: hash, less/equal_to, and a
+// heap type-erased std::function. Not ABI-compatible with libc++
+// std::function; all TUs must use this header (true for guest builds).
+#pragma once
+#include <stddef.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <utility>
+namespace std {
+template <class T> struct hash;
+template <> struct hash<bool> { size_t operator()(bool v) const noexcept { return (size_t)v; } };
+template <> struct hash<char> { size_t operator()(char v) const noexcept { return (size_t)(unsigned char)v; } };
+template <> struct hash<signed char> { size_t operator()(signed char v) const noexcept { return (size_t)(unsigned char)v; } };
+template <> struct hash<unsigned char> { size_t operator()(unsigned char v) const noexcept { return (size_t)v; } };
+template <> struct hash<short> { size_t operator()(short v) const noexcept { return (size_t)(unsigned short)v; } };
+template <> struct hash<unsigned short> { size_t operator()(unsigned short v) const noexcept { return (size_t)v; } };
+template <> struct hash<int> { size_t operator()(int v) const noexcept { return (size_t)(unsigned int)v; } };
+template <> struct hash<unsigned int> { size_t operator()(unsigned int v) const noexcept { return (size_t)v; } };
+template <> struct hash<long> { size_t operator()(long v) const noexcept { return (size_t)v; } };
+template <> struct hash<unsigned long> { size_t operator()(unsigned long v) const noexcept { return (size_t)v; } };
+template <> struct hash<long long> { size_t operator()(long long v) const noexcept { return (size_t)v; } };
+template <> struct hash<unsigned long long> { size_t operator()(unsigned long long v) const noexcept { return (size_t)v; } };
+template <class T> struct hash<T *> {
+  size_t operator()(T *p) const noexcept { return (size_t)(uintptr_t)p >> 4; }
+};
+template <class T> struct less { bool operator()(const T &a, const T &b) const { return a < b; } };
+template <class T> struct greater { bool operator()(const T &a, const T &b) const { return a > b; } };
+template <class T> struct equal_to { bool operator()(const T &a, const T &b) const { return a == b; } };
+
+template <class Sig> class function;
+template <class R, class... Args> class function<R(Args...)> {
+  struct Base {
+    virtual ~Base() {}
+    virtual R call(Args... args) = 0;
+    virtual Base *clone() const = 0;
+  };
+  template <class F> struct Impl : Base {
+    F f;
+    explicit Impl(F &&fn) : f(std::move(fn)) {}
+    R call(Args... args) override { return f(std::forward<Args>(args)...); }
+    Base *clone() const override { return new Impl(F(f)); }
+  };
+  Base *impl_;
+ public:
+  function() noexcept : impl_(nullptr) {}
+  function(decltype(nullptr)) noexcept : impl_(nullptr) {}
+  template <class F> function(F f) : impl_(new Impl<F>(std::move(f))) {}
+  function(const function &o) : impl_(o.impl_ ? o.impl_->clone() : nullptr) {}
+  function(function &&o) noexcept : impl_(o.impl_) { o.impl_ = nullptr; }
+  ~function() { delete impl_; }
+  function &operator=(const function &o) {
+    if (this != &o) { delete impl_; impl_ = o.impl_ ? o.impl_->clone() : nullptr; }
+    return *this;
+  }
+  function &operator=(function &&o) noexcept {
+    if (this != &o) { delete impl_; impl_ = o.impl_; o.impl_ = nullptr; }
+    return *this;
+  }
+  function &operator=(decltype(nullptr)) noexcept {
+    delete impl_; impl_ = nullptr; return *this;
+  }
+  explicit operator bool() const noexcept { return impl_ != nullptr; }
+  R operator()(Args... args) const { return impl_->call(std::forward<Args>(args)...); }
+  void swap(function &o) noexcept { std::swap(impl_, o.impl_); }
+};
+}  // namespace std

@@ -1,0 +1,134 @@
+// PS3Native stub: minimal std::thread over pthread_create.
+// Callable+args are decay-copied into a heap block (like the real
+// thing). Not libc++-ABI-compatible; guest-internal use only.
+#pragma once
+#include <pthread.h>
+#include <sched.h>
+#include <unistd.h>
+#include <stdlib.h>
+#include <chrono>
+#include <functional>
+#include <utility>
+namespace std {
+class thread {
+ public:
+  class id {
+    pthread_t t_;
+   public:
+    id() noexcept : t_(nullptr) {}
+    explicit id(pthread_t t) noexcept : t_(t) {}
+    bool operator==(id o) const noexcept {
+      return (t_ == nullptr && o.t_ == nullptr) ||
+             (t_ && o.t_ && pthread_equal(t_, o.t_));
+    }
+    bool operator!=(id o) const noexcept { return !(*this == o); }
+    bool operator<(id o) const noexcept { return t_ < o.t_; }
+    pthread_t native() const noexcept { return t_; }
+  };
+  typedef pthread_t native_handle_type;
+ private:
+  pthread_t t_;
+  bool joinable_;
+  struct TaskBase {
+    virtual ~TaskBase() {}
+    virtual void run() = 0;
+  };
+  template <class F, class... Args> struct Task : TaskBase {
+    F f;
+    // Args stored decayed in a simple tuple substitute: only the
+    // zero/one-arg shapes upstream needs are spelled out below via
+    // separate specializations; this primary handles F() only.
+    explicit Task(F &&fn) : f(std::move(fn)) {}
+    void run() override { f(); }
+  };
+  template <class F, class A> struct Task1 : TaskBase {
+    F f; A a;
+    Task1(F &&fn, A &&arg) : f(std::move(fn)), a(std::move(arg)) {}
+    void run() override { f(a); }
+  };
+  template <class F, class A, class B> struct Task2 : TaskBase {
+    F f; A a; B b;
+    Task2(F &&fn, A &&x, B &&y) : f(std::move(fn)), a(std::move(x)), b(std::move(y)) {}
+    void run() override { f(a, b); }
+  };
+  static void *trampoline(void *p) {
+    TaskBase *task = (TaskBase *)p;
+    task->run();
+    delete task;
+    return nullptr;
+  }
+  void start(TaskBase *task) {
+    if (pthread_create(&t_, nullptr, &trampoline, task) != 0) {
+      delete task;
+      abort();
+    }
+    joinable_ = true;
+  }
+ public:
+  thread() noexcept : t_(nullptr), joinable_(false) {}
+  template <class F> explicit thread(F f) : t_(nullptr), joinable_(false) {
+    start(new Task<F>(std::move(f)));
+  }
+  template <class F, class A>
+  thread(F f, A a) : t_(nullptr), joinable_(false) {
+    start(new Task1<F, A>(std::move(f), std::move(a)));
+  }
+  template <class F, class A, class B>
+  thread(F f, A a, B b) : t_(nullptr), joinable_(false) {
+    start(new Task2<F, A, B>(std::move(f), std::move(a), std::move(b)));
+  }
+  thread(thread &&o) noexcept : t_(o.t_), joinable_(o.joinable_) {
+    o.t_ = nullptr; o.joinable_ = false;
+  }
+  thread(const thread &) = delete;
+  thread &operator=(const thread &) = delete;
+  thread &operator=(thread &&o) noexcept {
+    if (joinable_) abort();  // std::terminate in the real library
+    t_ = o.t_; joinable_ = o.joinable_;
+    o.t_ = nullptr; o.joinable_ = false;
+    return *this;
+  }
+  ~thread() { if (joinable_) abort(); }
+  bool joinable() const noexcept { return joinable_; }
+  void join() {
+    if (joinable_) { pthread_join(t_, nullptr); joinable_ = false; }
+  }
+  void detach() {
+    if (joinable_) { pthread_detach(t_); joinable_ = false; }
+  }
+  id get_id() const noexcept { return joinable_ ? id(t_) : id(); }
+  native_handle_type native_handle() noexcept { return t_; }
+  void swap(thread &o) noexcept {
+    std::swap(t_, o.t_); std::swap(joinable_, o.joinable_);
+  }
+  static unsigned int hardware_concurrency() noexcept {
+    long n = sysconf(_SC_NPROCESSORS_ONLN);
+    return n > 0 ? (unsigned int)n : 0;
+  }
+};
+template <> struct hash<thread::id> {
+  size_t operator()(thread::id v) const noexcept {
+    uint64_t tid = 0;
+    if (v.native()) pthread_threadid_np(v.native(), &tid);
+    return (size_t)tid;
+  }
+};
+namespace this_thread {
+inline thread::id get_id() noexcept { return thread::id(pthread_self()); }
+inline void yield() noexcept { sched_yield(); }
+template <class Rep, class Period>
+void sleep_for(const chrono::duration<Rep, Period> &d) {
+  long long ns = chrono::duration_cast<chrono::nanoseconds>(d).count();
+  if (ns <= 0) return;
+  struct timespec ts;
+  ts.tv_sec = (time_t)(ns / 1000000000LL);
+  ts.tv_nsec = (long)(ns % 1000000000LL);
+  while (nanosleep(&ts, &ts) != 0) {
+  }
+}
+template <class Clock, class Dur>
+void sleep_until(const chrono::time_point<Clock, Dur> &tp) {
+  sleep_for(tp - Clock::now());
+}
+}  // namespace this_thread
+}  // namespace std

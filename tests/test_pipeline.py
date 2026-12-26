@@ -66,6 +66,26 @@ def make_fake_ps3recomp(root: Path) -> Path:
     }
     for name, body in scripts.items():
         (tools / name).write_text(body)
+    # Runtime-link selection validates the full pinned tree shape:
+    # HLE lib dirs, runtime dirs, explicit scaffold/at3/msl sources.
+    for d in ("system", "filesystem", "input", "audio", "video",
+              "network", "spurs", "sync", "codec", "font", "misc",
+              "hardware"):
+        (root / "libs" / d).mkdir(parents=True, exist_ok=True)
+    for d in ("diag", "memory", "platform", "ppu", "prx", "spu",
+              "syscalls"):
+        (root / "runtime" / d).mkdir(parents=True, exist_ok=True)
+    (root / "include").mkdir(exist_ok=True)
+    for rel in ("libs/video/rsx_shader_msl.cpp",
+                "third_party/at3_stub/at3_stub.c",
+                "runtime/ppu/ppu_loader.cpp",
+                "runtime/ppu/ppu_hle.cpp",
+                "runtime/ppu/ppu_fs.cpp",
+                "runtime/ppu/ppu_sysprx.cpp",
+                "runtime/spu/spu_dispatch_mt.c"):
+        f = root / rel
+        f.parent.mkdir(parents=True, exist_ok=True)
+        f.write_text("int fake_runtime_%s;" % f.stem.replace("-", "_"))
     return root
 
 

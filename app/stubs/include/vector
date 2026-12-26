@@ -1,0 +1,159 @@
+// PS3Native stub: minimal header-only std::vector (ptr/size/cap,
+// 24 bytes like libc++ but not libc++-compatible across boundaries).
+// Allocation failure aborts (-fno-exceptions guest builds).
+#pragma once
+#include <stddef.h>
+#include <stdlib.h>
+#include <string.h>
+#include <initializer_list>
+#include <new>
+#include <utility>
+namespace std {
+template <class T> class vector {
+  T *ptr_;
+  size_t size_;
+  size_t cap_;
+  void grow(size_t need) {
+    if (need <= cap_) return;
+    size_t nc = cap_ ? cap_ : 4;
+    while (nc < need) nc = nc + nc / 2 + 1;
+    T *np = (T *)malloc(nc * sizeof(T));
+    if (!np) abort();
+    for (size_t i = 0; i < size_; i++) {
+      new (&np[i]) T(std::move(ptr_[i]));
+      ptr_[i].~T();
+    }
+    free(ptr_);
+    ptr_ = np; cap_ = nc;
+  }
+ public:
+  typedef T value_type;
+  typedef size_t size_type;
+  typedef T *iterator;
+  typedef const T *const_iterator;
+  vector() noexcept : ptr_(nullptr), size_(0), cap_(0) {}
+  explicit vector(size_t n) : ptr_(nullptr), size_(0), cap_(0) { resize(n); }
+  vector(size_t n, const T &v) : ptr_(nullptr), size_(0), cap_(0) {
+    grow(n);
+    for (size_t i = 0; i < n; i++) new (&ptr_[i]) T(v);
+    size_ = n;
+  }
+  vector(std::initializer_list<T> il) : ptr_(nullptr), size_(0), cap_(0) {
+    grow(il.size());
+    for (const T &v : il) new (&ptr_[size_++]) T(v);
+  }
+  template <class It> vector(It first, It last) : ptr_(nullptr), size_(0), cap_(0) {
+    for (; first != last; ++first) push_back(*first);
+  }
+  vector(const vector &o) : ptr_(nullptr), size_(0), cap_(0) {
+    grow(o.size_);
+    for (size_t i = 0; i < o.size_; i++) new (&ptr_[i]) T(o.ptr_[i]);
+    size_ = o.size_;
+  }
+  vector(vector &&o) noexcept : ptr_(o.ptr_), size_(o.size_), cap_(o.cap_) {
+    o.ptr_ = nullptr; o.size_ = 0; o.cap_ = 0;
+  }
+  ~vector() { clear(); free(ptr_); }
+  vector &operator=(const vector &o) {
+    if (this != &o) { clear(); grow(o.size_);
+      for (size_t i = 0; i < o.size_; i++) new (&ptr_[i]) T(o.ptr_[i]);
+      size_ = o.size_; }
+    return *this;
+  }
+  vector &operator=(vector &&o) noexcept {
+    if (this != &o) {
+      clear(); free(ptr_);
+      ptr_ = o.ptr_; size_ = o.size_; cap_ = o.cap_;
+      o.ptr_ = nullptr; o.size_ = 0; o.cap_ = 0;
+    }
+    return *this;
+  }
+  size_t size() const noexcept { return size_; }
+  size_t capacity() const noexcept { return cap_; }
+  bool empty() const noexcept { return size_ == 0; }
+  T *data() noexcept { return ptr_; }
+  const T *data() const noexcept { return ptr_; }
+  T &operator[](size_t i) noexcept { return ptr_[i]; }
+  const T &operator[](size_t i) const noexcept { return ptr_[i]; }
+  T &at(size_t i) { if (i >= size_) abort(); return ptr_[i]; }
+  const T &at(size_t i) const { if (i >= size_) abort(); return ptr_[i]; }
+  T &front() noexcept { return ptr_[0]; }
+  const T &front() const noexcept { return ptr_[0]; }
+  T &back() noexcept { return ptr_[size_ - 1]; }
+  const T &back() const noexcept { return ptr_[size_ - 1]; }
+  iterator begin() noexcept { return ptr_; }
+  iterator end() noexcept { return ptr_ ? ptr_ + size_ : nullptr; }
+  const_iterator begin() const noexcept { return ptr_; }
+  const_iterator end() const noexcept { return ptr_ ? ptr_ + size_ : nullptr; }
+  const_iterator cbegin() const noexcept { return ptr_; }
+  const_iterator cend() const noexcept { return end(); }
+  void reserve(size_t n) { grow(n); }
+  void clear() noexcept {
+    for (size_t i = 0; i < size_; i++) ptr_[i].~T();
+    size_ = 0;
+  }
+  void resize(size_t n) {
+    if (n < size_) {
+      for (size_t i = n; i < size_; i++) ptr_[i].~T();
+    } else if (n > size_) {
+      grow(n);
+      for (size_t i = size_; i < n; i++) new (&ptr_[i]) T();
+    }
+    size_ = n;
+  }
+  void resize(size_t n, const T &v) {
+    if (n < size_) {
+      for (size_t i = n; i < size_; i++) ptr_[i].~T();
+      size_ = n;
+    } else {
+      while (size_ < n) push_back(v);
+    }
+  }
+  void assign(size_t n, const T &v) { clear(); resize(n, v); }
+  template <class It> void assign(It first, It last) {
+    clear();
+    for (; first != last; ++first) push_back(*first);
+  }
+  void push_back(const T &v) { grow(size_ + 1); new (&ptr_[size_++]) T(v); }
+  void push_back(T &&v) { grow(size_ + 1); new (&ptr_[size_++]) T(std::move(v)); }
+  template <class... Args> T &emplace_back(Args &&... args) {
+    grow(size_ + 1);
+    new (&ptr_[size_]) T(std::forward<Args>(args)...);
+    return ptr_[size_++];
+  }
+  void pop_back() { ptr_[--size_].~T(); }
+  iterator insert(const_iterator pos, const T &v) {
+    size_t i = (size_t)(pos - ptr_);
+    grow(size_ + 1);
+    if (i < size_) {
+      new (&ptr_[size_]) T(std::move(ptr_[size_ - 1]));
+      for (size_t j = size_ - 1; j > i; j--) ptr_[j] = std::move(ptr_[j - 1]);
+      ptr_[i] = v;
+    } else {
+      new (&ptr_[size_]) T(v);
+    }
+    size_++;
+    return ptr_ + i;
+  }
+  iterator erase(const_iterator pos) { return erase(pos, pos + 1); }
+  iterator erase(const_iterator first, const_iterator last) {
+    size_t i = (size_t)(first - ptr_);
+    size_t n = (size_t)(last - first);
+    for (size_t j = i; j + n < size_; j++) ptr_[j] = std::move(ptr_[j + n]);
+    for (size_t j = size_ - n; j < size_; j++) ptr_[j].~T();
+    size_ -= n;
+    return ptr_ + i;
+  }
+  void swap(vector &o) noexcept {
+    std::swap(ptr_, o.ptr_); std::swap(size_, o.size_); std::swap(cap_, o.cap_);
+  }
+};
+template <class T>
+bool operator==(const vector<T> &a, const vector<T> &b) {
+  if (a.size() != b.size()) return false;
+  for (size_t i = 0; i < a.size(); i++) if (!(a[i] == b[i])) return false;
+  return true;
+}
+template <class T>
+bool operator!=(const vector<T> &a, const vector<T> &b) { return !(a == b); }
+}  // namespace std

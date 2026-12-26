@@ -1,0 +1,119 @@
+// PS3Native stub: minimal <type_traits> for the runtime's be_t<T>
+// and friends. Only the traits actually referenced are provided;
+// extend here rather than letting a missing trait fail a guest build.
+#pragma once
+#include <stddef.h>
+namespace std {
+template <typename T, T V> struct integral_constant {
+  static constexpr T value = V;
+  typedef T value_type;
+  typedef integral_constant type;
+  constexpr operator T() const noexcept { return value; }
+};
+typedef integral_constant<bool, true> true_type;
+typedef integral_constant<bool, false> false_type;
+
+template <bool B, typename T = void> struct enable_if {};
+template <typename T> struct enable_if<true, T> { typedef T type; };
+template <bool B, typename T = void>
+using enable_if_t = typename enable_if<B, T>::type;
+
+template <bool B, typename T, typename F> struct conditional { typedef T type; };
+template <typename T, typename F> struct conditional<false, T, F> { typedef F type; };
+template <bool B, typename T, typename F>
+using conditional_t = typename conditional<B, T, F>::type;
+
+template <typename T> struct remove_const { typedef T type; };
+template <typename T> struct remove_const<const T> { typedef T type; };
+template <typename T> struct remove_volatile { typedef T type; };
+template <typename T> struct remove_volatile<volatile T> { typedef T type; };
+template <typename T> struct remove_cv {
+  typedef typename remove_volatile<typename remove_const<T>::type>::type type;
+};
+template <typename T> using remove_cv_t = typename remove_cv<T>::type;
+template <typename T> struct remove_reference { typedef T type; };
+template <typename T> struct remove_reference<T &> { typedef T type; };
+template <typename T> struct remove_reference<T &&> { typedef T type; };
+template <typename T>
+using remove_reference_t = typename remove_reference<T>::type;
+template <typename T> struct remove_pointer { typedef T type; };
+template <typename T> struct remove_pointer<T *> { typedef T type; };
+template <typename T> struct decay {
+  typedef typename remove_cv<typename remove_reference<T>::type>::type type;
+};
+template <typename T> using decay_t = typename decay<T>::type;
+
+template <typename A, typename B> struct is_same : false_type {};
+template <typename T> struct is_same<T, T> : true_type {};
+template <typename T> struct is_void : is_same<remove_cv_t<T>, void> {};
+template <typename T> struct is_pointer : false_type {};
+template <typename T> struct is_pointer<T *> : true_type {};
+template <typename T> struct is_reference : false_type {};
+template <typename T> struct is_reference<T &> : true_type {};
+template <typename T> struct is_reference<T &&> : true_type {};
+template <typename T> struct is_array : false_type {};
+template <typename T> struct is_array<T[]> : true_type {};
+template <typename T, size_t N> struct is_array<T[N]> : true_type {};
+template <typename T> struct is_const : false_type {};
+template <typename T> struct is_const<const T> : true_type {};
+template <typename T> struct is_enum : integral_constant<bool, __is_enum(T)> {};
+template <typename T>
+struct is_integral
+    : integral_constant<bool, __is_integral(T)> {};
+template <typename T>
+struct is_floating_point
+    : integral_constant<bool, __is_floating_point(T)> {};
+template <typename T>
+struct is_arithmetic
+    : integral_constant<bool, is_integral<T>::value ||
+                                  is_floating_point<T>::value> {};
+template <typename T>
+struct is_signed : integral_constant<bool, __is_signed(T)> {};
+template <typename T>
+struct is_unsigned : integral_constant<bool, __is_unsigned(T)> {};
+template <typename T>
+struct is_class : integral_constant<bool, __is_class(T)> {};
+template <typename T>
+struct is_trivially_copyable
+    : integral_constant<bool, __is_trivially_copyable(T)> {};
+template <typename T>
+struct is_standard_layout
+    : integral_constant<bool, __is_standard_layout(T)> {};
+template <typename B, typename D>
+struct is_base_of : integral_constant<bool, __is_base_of(B, D)> {};
+template <typename T, typename... A>
+struct is_constructible
+    : integral_constant<bool, __is_constructible(T, A...)> {};
+template <typename T>
+struct is_default_constructible
+    : integral_constant<bool, __is_constructible(T)> {};
+template <typename T>
+struct is_copy_constructible
+    : integral_constant<bool, __is_constructible(T, const T &)> {};
+template <typename T>
+struct is_move_constructible
+    : integral_constant<bool, __is_constructible(T, T &&)> {};
+template <typename T> struct underlying_type {
+  typedef __underlying_type(T) type;
+};
+template <typename T>
+using underlying_type_t = typename underlying_type<T>::type;
+template <typename T> struct make_unsigned {
+  typedef typename conditional<
+      is_same<remove_cv_t<T>, bool>::value, unsigned int,
+      typename conditional<sizeof(T) == 1, unsigned char,
+          typename conditional<sizeof(T) == 2, unsigned short,
+              typename conditional<sizeof(T) == 4, unsigned int,
+                                   unsigned long long>::type>::type>::type>::type
+      type;
+};
+template <typename T> using make_unsigned_t = typename make_unsigned<T>::type;
+template <typename T> struct make_signed {
+  typedef typename conditional<
+      sizeof(T) == 1, signed char,
+      typename conditional<sizeof(T) == 2, short,
+          typename conditional<sizeof(T) == 4, int, long long>::type>::type>::type
+      type;
+};
+template <typename T> using make_signed_t = typename make_signed<T>::type;
+}  // namespace std

@@ -1,0 +1,112 @@
+// PS3Native stub: minimal <chrono> (durations + steady/system clock
+// over clock_gettime). Enough for now()/duration_cast/sleep_for.
+#pragma once
+#include <stdint.h>
+#include <time.h>
+namespace std {
+template <intmax_t Num, intmax_t Den = 1> struct ratio {
+  static const intmax_t num = Num;
+  static const intmax_t den = Den;
+};
+typedef ratio<1, 1000000000> nano;
+typedef ratio<1, 1000000> micro;
+typedef ratio<1, 1000> milli;
+typedef ratio<1, 100> centi;
+typedef ratio<1, 10> deci;
+typedef ratio<1> ratio_one;
+typedef ratio<60> ratio_minute;
+typedef ratio<3600> ratio_hour;
+namespace chrono {
+template <class Rep, class Period = ratio_one> class duration {
+  Rep rep_;
+ public:
+  typedef Rep rep;
+  typedef Period period;
+  duration() noexcept : rep_(0) {}
+  explicit duration(const Rep &r) noexcept : rep_(r) {}
+  template <class R2, class P2>
+  duration(const duration<R2, P2> &o) noexcept
+      : rep_((Rep)((__int128)o.count() * P2::num * Period::den /
+                   (P2::den * Period::num))) {}
+  Rep count() const noexcept { return rep_; }
+  duration operator+(const duration &o) const noexcept { return duration(rep_ + o.rep_); }
+  duration operator-(const duration &o) const noexcept { return duration(rep_ - o.rep_); }
+  duration &operator+=(const duration &o) noexcept { rep_ += o.rep_; return *this; }
+  duration &operator-=(const duration &o) noexcept { rep_ -= o.rep_; return *this; }
+  bool operator==(const duration &o) const noexcept { return rep_ == o.rep_; }
+  bool operator!=(const duration &o) const noexcept { return rep_ != o.rep_; }
+  bool operator<(const duration &o) const noexcept { return rep_ < o.rep_; }
+  bool operator<=(const duration &o) const noexcept { return rep_ <= o.rep_; }
+  bool operator>(const duration &o) const noexcept { return rep_ > o.rep_; }
+  bool operator>=(const duration &o) const noexcept { return rep_ >= o.rep_; }
+  static duration zero() noexcept { return duration(0); }
+};
+typedef duration<long long, nano> nanoseconds;
+typedef duration<long long, micro> microseconds;
+typedef duration<long long, milli> milliseconds;
+typedef duration<long long> seconds;
+typedef duration<long long, ratio_minute> minutes;
+typedef duration<long long, ratio_hour> hours;
+template <class To, class Rep, class Period>
+To duration_cast(const duration<Rep, Period> &d) noexcept {
+  return To((typename To::rep)((__int128)d.count() * Period::num *
+                                To::period::den /
+                                (Period::den * To::period::num)));
+}
+template <class Clock, class Dur = typename Clock::duration> class time_point {
+  Dur dur_;
+ public:
+  typedef Clock clock;
+  typedef Dur duration;
+  time_point() noexcept : dur_(0) {}
+  explicit time_point(const Dur &d) noexcept : dur_(d) {}
+  Dur time_since_epoch() const noexcept { return dur_; }
+  time_point operator+(const Dur &d) const noexcept { return time_point(dur_ + d); }
+  time_point operator-(const Dur &d) const noexcept { return time_point(dur_ - d); }
+  time_point &operator+=(const Dur &d) noexcept { dur_ += d; return *this; }
+  time_point &operator-=(const Dur &d) noexcept { dur_ -= d; return *this; }
+  bool operator==(const time_point &o) const noexcept { return dur_ == o.dur_; }
+  bool operator!=(const time_point &o) const noexcept { return dur_ != o.dur_; }
+  bool operator<(const time_point &o) const noexcept { return dur_ < o.dur_; }
+  bool operator<=(const time_point &o) const noexcept { return dur_ <= o.dur_; }
+  bool operator>(const time_point &o) const noexcept { return dur_ > o.dur_; }
+  bool operator>=(const time_point &o) const noexcept { return dur_ >= o.dur_; }
+};
+template <class Clock, class Dur>
+Dur operator-(const time_point<Clock, Dur> &a,
+              const time_point<Clock, Dur> &b) noexcept {
+  return a.time_since_epoch() - b.time_since_epoch();
+}
+struct steady_clock {
+  typedef nanoseconds duration;
+  typedef duration::rep rep;
+  typedef duration::period period;
+  typedef time_point<steady_clock> time_point;
+  static const bool is_steady = true;
+  static time_point now() noexcept {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return time_point(duration((long long)ts.tv_sec * 1000000000LL + ts.tv_nsec));
+  }
+};
+struct system_clock {
+  typedef nanoseconds duration;
+  typedef duration::rep rep;
+  typedef duration::period period;
+  typedef time_point<system_clock> time_point;
+  static const bool is_steady = false;
+  static time_point now() noexcept {
+    struct timespec ts;
+    clock_gettime(CLOCK_REALTIME, &ts);
+    return time_point(duration((long long)ts.tv_sec * 1000000000LL + ts.tv_nsec));
+  }
+  static time_t to_time_t(const time_point &tp) noexcept {
+    return (time_t)duration_cast<seconds>(tp.time_since_epoch()).count();
+  }
+  static time_point from_time_t(time_t t) noexcept {
+    return time_point(duration_cast<duration>(seconds((long long)t)));
+  }
+};
+typedef steady_clock high_resolution_clock;
+}  // namespace chrono
+}  // namespace std

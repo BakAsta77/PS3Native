@@ -1,2 +1,19 @@
 #pragma once
 #include <math.h>
+namespace std {
+using ::fabs; using ::sqrt; using ::sin; using ::cos; using ::tan;
+using ::asin; using ::acos; using ::atan; using ::atan2; using ::pow;
+using ::exp; using ::exp2; using ::log; using ::log2; using ::log10;
+using ::floor; using ::ceil; using ::round; using ::fmod; using ::fmin;
+using ::fmax; using ::trunc; using ::hypot; using ::sinh; using ::cosh;
+using ::tanh; using ::fma;
+inline float fabs(float x) { return fabsf(x); }
+inline float sqrt(float x) { return sqrtf(x); }
+inline float sin(float x) { return sinf(x); }
+inline float cos(float x) { return cosf(x); }
+inline float floor(float x) { return floorf(x); }
+inline float ceil(float x) { return ceilf(x); }
+inline float pow(float x, float y) { return powf(x, y); }
+inline float exp(float x) { return expf(x); }
+inline float log(float x) { return logf(x); }
+}

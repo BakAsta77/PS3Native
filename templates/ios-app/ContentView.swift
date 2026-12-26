@@ -25,12 +25,13 @@ struct ContentView: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 20) {
                     header
+                    playPanel
+                    logPanel
+                    // Secondary/dev diagnostics below the fold.
                     proofPanel
-                    guestPanel
                     metalPanel
                     inputPanel
                     devicePanel
-                    logPanel
                 }
                 .frame(maxWidth: 920)
                 .padding(.horizontal, 20)
@@ -108,29 +109,29 @@ struct ContentView: View {
         }
     }
 
-    private var guestPanel: some View {
-        panelView(title: "Guest module", systemImage: "shippingbox.fill") {
+    private var playPanel: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            Button(action: { guest.play(); syncGuestLog() }) {
+                Label("PLAY", systemImage: "play.fill")
+                    .font(.system(size: 34, weight: .black, design: .rounded))
+                    .frame(maxWidth: .infinity, minHeight: 84)
+            }
+            .buttonStyle(.borderedProminent)
+            .tint(accent)
+            .accessibilityLabel("Play game")
             Text(guest.statusText)
-                .foregroundStyle(.white.opacity(0.82))
-            Text("Copy guest.dylib into Files \u{2192} On My iPhone \u{2192} PS3Native, signed with the same team as this shell.")
+                .font(.headline)
+                .foregroundStyle(.white.opacity(0.85))
+            Text("Game files: Files \u{2192} On My iPhone \u{2192} PS3Native \u{2192} game/PS3_GAME (data/ or PS3_GAME at root also work).")
                 .font(.footnote)
                 .foregroundStyle(.white.opacity(0.68))
-            HStack(spacing: 12) {
-                Button(action: { guest.load(); syncGuestLog() }) {
-                    Label("LOAD GUEST", systemImage: "arrow.down.doc.fill")
-                        .font(.headline.weight(.black))
-                        .frame(maxWidth: .infinity, minHeight: 52)
-                }
-                .buttonStyle(.borderedProminent)
-                .tint(accent)
-                Button(action: { guest.runEntry(); syncGuestLog() }) {
-                    Label("RUN ENTRY", systemImage: "play.fill")
-                        .font(.headline.weight(.bold))
-                        .frame(maxWidth: .infinity, minHeight: 52)
-                }
-                .buttonStyle(.bordered)
-                .tint(.white)
-            }
+        }
+        .padding(20)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(panel, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+        .overlay {
+            RoundedRectangle(cornerRadius: 20, style: .continuous)
+                .stroke(.white.opacity(0.09), lineWidth: 1)
         }
     }
 

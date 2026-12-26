@@ -1,0 +1,43 @@
+// PS3Native stub: minimal <utility> (header-only, no libc++ needed).
+#pragma once
+#include <stddef.h>
+#include <type_traits>
+namespace std {
+template <class T>
+typename remove_reference<T>::type &&move(T &&t) noexcept {
+  return static_cast<typename remove_reference<T>::type &&>(t);
+}
+template <class T> T &&forward(typename remove_reference<T>::type &t) noexcept {
+  return static_cast<T &&>(t);
+}
+template <class T> T &&forward(typename remove_reference<T>::type &&t) noexcept {
+  return static_cast<T &&>(t);
+}
+template <class T> void swap(T &a, T &b) noexcept {
+  T tmp = std::move(a); a = std::move(b); b = std::move(tmp);
+}
+template <class T1, class T2> struct pair {
+  T1 first; T2 second;
+  pair() : first(), second() {}
+  pair(const T1 &a, const T2 &b) : first(a), second(b) {}
+  template <class U1, class U2>
+  pair(U1 &&a, U2 &&b) : first(std::forward<U1>(a)), second(std::forward<U2>(b)) {}
+  template <class U1, class U2>
+  pair(const pair<U1, U2> &o) : first(o.first), second(o.second) {}
+  template <class U1, class U2>
+  pair(pair<U1, U2> &&o) : first(std::move(o.first)), second(std::move(o.second)) {}
+};
+template <class T1, class T2>
+pair<typename remove_reference<T1>::type, typename remove_reference<T2>::type>
+make_pair(T1 &&a, T2 &&b) {
+  return pair<typename remove_reference<T1>::type,
+              typename remove_reference<T2>::type>(std::forward<T1>(a),
+                                                   std::forward<T2>(b));
+}
+template <class T1, class T2>
+bool operator==(const pair<T1, T2> &a, const pair<T1, T2> &b) {
+  return a.first == b.first && a.second == b.second;
+}
+template <class T1, class T2>
+bool operator!=(const pair<T1, T2> &a, const pair<T1, T2> &b) { return !(a == b); }
+}  // namespace std

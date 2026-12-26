@@ -106,6 +106,7 @@ def compile_guest(sources: list[Path], out_dylib: Path,
                   min_ios: str = "17.0", jobs: int | None = None,
                   opt: str = "-O1",
                   include_dirs: list[Path] | None = None,
+                  source_flags: dict | None = None,
                   log=print, cancel_token=None) -> Path:
     """Compile sources in parallel (auto jobs, RAM-guarded) and link
     guest.dylib with ad-hoc signature area for external signers.
@@ -146,6 +147,10 @@ def compile_guest(sources: list[Path], out_dylib: Path,
     core_flags = [f for f in flags if not f.startswith("-I")]
     entries = stamp.get("entries", {}) if [f for f in stamp.get("flags", []) if not f.startswith("-I")] == core_flags else {}
 
+    # Per-source extra flags (runtime defines, SPU musttail): kept out
+    # of core_flags so adding runtime sources does not invalidate the
+    # cached lifted-guest objects; each stamp entry records its own.
+    extra = {str(Path(k)): list(v) for k, v in (source_flags or {}).items()}
     plan = []  # (index, src, obj, cached)
     for index, src in enumerate(sources):
         obj = obj_dir / f"{index:04d}-{src.stem}.o"
@@ -154,7 +159,8 @@ def compile_guest(sources: list[Path], out_dylib: Path,
         cached = (obj.is_file() and obj.stat().st_size > 0
                   and obj.stat().st_mtime >= st.st_mtime
                   and entry.get("size") == st.st_size
-                  and entry.get("mtime") == st.st_mtime)
+                  and entry.get("mtime") == st.st_mtime
+                  and entry.get("extra", []) == extra.get(str(Path(src)), []))
         plan.append((index, Path(src), obj, cached))
     todo = [item for item in plan if not item[3]]
     skipped = len(plan) - len(todo)
@@ -170,7 +176,8 @@ def compile_guest(sources: list[Path], out_dylib: Path,
             if cancel_token is not None:
                 cancel_token.check()
             log(f"[compile] \u25b6 {index + 1}/{len(sources)} {src.name} \u2026")
-            argv = [info["clang"], *flags, "-c", str(src), "-o", str(obj)]
+            argv = [info["clang"], *flags, *extra.get(str(src), []),
+                    "-c", str(src), "-o", str(obj)]
             if cancel_token is not None:
                 proc = cancel_token.run(argv)  # raises BuildCancelled
             else:
@@ -181,7 +188,8 @@ def compile_guest(sources: list[Path], out_dylib: Path,
                 raise RuntimeError(
                     f"compile failed ({proc.returncode}): {src.name}\n{tail}")
             st = src.stat()
-            entries[obj.name] = {"size": st.st_size, "mtime": st.st_mtime}
+            entries[obj.name] = {"size": st.st_size, "mtime": st.st_mtime,
+                                 "extra": extra.get(str(src), [])}
             return item
 
         with ThreadPoolExecutor(max_workers=min(jobs, len(todo))) as pool:
@@ -191,7 +199,8 @@ def compile_guest(sources: list[Path], out_dylib: Path,
                     index, src, obj, _ = fut.result()  # raises on first error
                     done_count += 1
                     st = src.stat()
-                    entries[obj.name] = {"size": st.st_size, "mtime": st.st_mtime}
+                    entries[obj.name] = {"size": st.st_size, "mtime": st.st_mtime,
+                                 "extra": extra.get(str(src), [])}
                     log(f"[compile] \u2713 {index + 1}/{len(sources)} "
                         f"{src.name} ({time.monotonic() - started:.0f}s)")
             except BaseException:

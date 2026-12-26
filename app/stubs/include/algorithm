@@ -1,0 +1,51 @@
+// PS3Native stub: minimal <algorithm> subset.
+#pragma once
+#include <stddef.h>
+#include <utility>
+namespace std {
+template <class T> const T &min(const T &a, const T &b) { return b < a ? b : a; }
+template <class T> const T &max(const T &a, const T &b) { return a < b ? b : a; }
+template <class T> T clamp(const T &v, const T &lo, const T &hi) {
+  return v < lo ? lo : (hi < v ? hi : v);
+}
+template <class It, class T> It find(It first, It last, const T &v) {
+  for (; first != last; ++first) if (*first == v) return first;
+  return last;
+}
+template <class It, class Pred> It find_if(It first, It last, Pred p) {
+  for (; first != last; ++first) if (p(*first)) return first;
+  return last;
+}
+template <class It, class T> size_t count(It first, It last, const T &v) {
+  size_t n = 0;
+  for (; first != last; ++first) if (*first == v) ++n;
+  return n;
+}
+template <class In, class Out> Out copy(In first, In last, Out out) {
+  for (; first != last; ++first, ++out) *out = *first;
+  return out;
+}
+template <class It, class T> void fill(It first, It last, const T &v) {
+  for (; first != last; ++first) *first = v;
+}
+template <class It> void reverse(It first, It last) {
+  while (first < last) { --last; if (first < last) { swap(*first, *last); ++first; } }
+}
+template <class It, class Cmp> void sort(It first, It last, Cmp cmp) {
+  // Simple quicksort; adequate for guest-side tables.
+  if (last - first < 2) return;
+  It pivot = first + (last - first) / 2;
+  swap(*pivot, *(last - 1));
+  It store = first;
+  for (It i = first; i < last - 1; ++i) {
+    if (cmp(*i, *(last - 1))) { swap(*i, *store); ++store; }
+  }
+  swap(*store, *(last - 1));
+  sort(first, store, cmp);
+  sort(store + 1, last, cmp);
+}
+template <class It> void sort(It first, It last) {
+  sort(first, last,
+       [](decltype(*first) a, decltype(*first) b) { return a < b; });
+}
+}  // namespace std

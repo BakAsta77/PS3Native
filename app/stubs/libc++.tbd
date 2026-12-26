@@ -4,5 +4,8 @@ targets: [ arm64-ios ]
 install-name: '/usr/lib/libc++.1.dylib'
 exports:
   - targets: [ arm64-ios ]
-    symbols: [ __ZdlPv, __ZdaPv, __Znwm, __Znam, __cxa_throw, __cxa_allocate_exception, __cxa_free_exception, __cxa_begin_catch, __cxa_end_catch, __cxa_pure_virtual, __gxx_personality_v0 ]
+    symbols: [ __Unwind_Resume, __ZSt7nothrow, __ZSt9terminatev, __ZdaPv, __ZdaPvm, __ZdlPv,
+               __ZdlPvm, __Znam, __ZnamRKSt9nothrow_t, __Znwm, __ZnwmRKSt9nothrow_t, ___cxa_allocate_exception,
+               ___cxa_begin_catch, ___cxa_current_exception_type, ___cxa_end_catch, ___cxa_free_exception, ___cxa_guard_abort, ___cxa_guard_acquire,
+               ___cxa_guard_release, ___cxa_pure_virtual, ___cxa_rethrow, ___cxa_throw, ___gxx_personality_v0 ]
 ...

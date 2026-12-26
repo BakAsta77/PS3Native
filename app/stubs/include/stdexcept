@@ -1,0 +1,49 @@
+// PS3Native stub: minimal <stdexcept>.
+// NOTE: guest builds compile with -fno-exceptions, so any actual
+// `throw` in upstream code will not compile regardless of this header;
+// these classes only satisfy declarations/catch-free references.
+#pragma once
+#include <string>
+namespace std {
+class exception {
+ public:
+  exception() noexcept {}
+  virtual ~exception() {}
+  virtual const char *what() const noexcept { return "std::exception"; }
+};
+class logic_error : public exception {
+  string msg_;
+ public:
+  explicit logic_error(const char *m) : msg_(m) {}
+  explicit logic_error(const string &m) : msg_(m) {}
+  const char *what() const noexcept override { return msg_.c_str(); }
+};
+class runtime_error : public exception {
+  string msg_;
+ public:
+  explicit runtime_error(const char *m) : msg_(m) {}
+  explicit runtime_error(const string &m) : msg_(m) {}
+  const char *what() const noexcept override { return msg_.c_str(); }
+};
+class domain_error : public logic_error {
+ public: explicit domain_error(const char *m) : logic_error(m) {}
+};
+class invalid_argument : public logic_error {
+ public: explicit invalid_argument(const char *m) : logic_error(m) {}
+};
+class length_error : public logic_error {
+ public: explicit length_error(const char *m) : logic_error(m) {}
+};
+class out_of_range : public logic_error {
+ public: explicit out_of_range(const char *m) : logic_error(m) {}
+};
+class range_error : public runtime_error {
+ public: explicit range_error(const char *m) : runtime_error(m) {}
+};
+class overflow_error : public runtime_error {
+ public: explicit overflow_error(const char *m) : runtime_error(m) {}
+};
+class underflow_error : public runtime_error {
+ public: explicit underflow_error(const char *m) : runtime_error(m) {}
+};
+}  // namespace std

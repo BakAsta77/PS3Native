@@ -21,6 +21,7 @@ final class GuestLoader: ObservableObject {
         case failed(String)           // dlerror / missing symbol text
         case loaded(name: String)
         case entryRan(Int32)
+        case running
     }
 
     @Published private(set) var status: Status = .notLoaded
@@ -39,6 +40,7 @@ final class GuestLoader: ObservableObject {
         case .failed(let why): return "Guest load failed: \(why)"
         case .loaded(let name): return "Guest loaded: \(name)"
         case .entryRan(let code): return "Guest entry returned \(code)"
+        case .running: return "Game running\u{2026}"
         }
     }
 
@@ -111,6 +113,23 @@ final class GuestLoader: ObservableObject {
 
         status = .loaded(name: name)
         appendLog("guest loaded: \(name)")
+    }
+
+    /// PLAY: load (if needed) + run entry, off the main thread so
+    /// the launcher stays responsive when boot dispatch lands.
+    func play() {
+        if entryFn == nil { load() }
+        guard entryFn != nil else { return }
+        status = .running
+        appendLog("PLAY: calling ps3native_guest_entry ...")
+        let fn = entryFn!
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let code = fn()
+            DispatchQueue.main.async {
+                self?.status = .entryRan(code)
+                self?.appendLog("ps3native_guest_entry returned \(code)")
+            }
+        }
     }
 
     /// Call the guest entry point. The guest runs on the calling thread;
