@@ -4,3 +4,4 @@ extern void *malloc(unsigned long);
 void *ps3native_guest_alloc(unsigned long n) { return malloc(n); }
 int ps3native_guest_add(int a, int b) { return a + b; }
 const char *ps3native_guest_name(void) { return "PS3Native guest demo"; }
+int ps3native_guest_entry(void) { return 42; }

@@ -45,22 +45,45 @@ def doctor() -> dict:
     }
 
 
+def _run(argv: list[str], log) -> None:
+    log("$ " + " ".join(argv))
+    proc = subprocess.run(argv, capture_output=True, text=True)
+    if proc.returncode != 0:
+        tail = (proc.stderr or proc.stdout or "").strip()[-4000:]
+        raise RuntimeError(
+            f"command failed ({proc.returncode}): {argv[0]}\n{tail}")
+
+
 def compile_guest(sources: list[Path], out_dylib: Path,
                   min_ios: str = "17.0", jobs: int = 1,
+                  include_dirs: list[Path] | None = None,
                   log=print) -> Path:
-    """Compile sources (serial by default: guest chunks are memory-heavy)
-    and link guest.dylib with ad-hoc signature area for external signers."""
+    """Compile sources (serial: guest chunks are memory-heavy, parallel
+    clang OOM-killed on 6 GB) and link guest.dylib with ad-hoc signature
+    area for external signers. `jobs` is accepted for API stability;
+    values >1 are clamped to serial until chunk sizes shrink."""
+    if not sources:
+        raise ValueError("compile_guest: no sources given")
+    missing = [str(s) for s in sources if not Path(s).is_file()]
+    if missing:
+        raise ValueError(f"compile_guest: missing source(s): {missing}")
+    if jobs != 1:
+        log(f"[compile] jobs={jobs} requested; staying serial (low memory)")
     info = doctor()
     if not info["ready"]:
         raise RuntimeError(info["hint"])
     out_dylib.parent.mkdir(parents=True, exist_ok=True)
+    obj_dir = out_dylib.parent / "obj"
+    obj_dir.mkdir(parents=True, exist_ok=True)
+    includes = [f"-I{d}" for d in (include_dirs or [])]
     objects: list[Path] = []
-    for src in sources:
-        obj = out_dylib.parent / (src.stem + ".o")
+    for index, src in enumerate(sources):
+        # Index prefix: lifted chunks in different dirs can share a stem;
+        # stem-only names silently overwrote each other's objects.
+        obj = obj_dir / f"{index:04d}-{src.stem}.o"
         argv = [info["clang"], "-target", f"arm64-apple-ios{min_ios}",
-                "-O2", "-c", str(src), "-o", str(obj)]
-        log("$ " + " ".join(argv))
-        subprocess.run(argv, check=True)
+                "-O2", *includes, "-c", str(src), "-o", str(obj)]
+        _run(argv, log)
         objects.append(obj)
     lld = info["lld"]
     argv = ([] if "ld64" in Path(lld).name else ["-flavor", "darwin"])
@@ -70,8 +93,7 @@ def compile_guest(sources: list[Path], out_dylib: Path,
             "-o", str(out_dylib),
             *[str(o) for o in objects],
             *[str(s) for s in STUBS]]
-    log("$ " + " ".join(argv))
-    subprocess.run(argv, check=True)
+    _run(argv, log)
     log(f"guest.dylib: {out_dylib} ({out_dylib.stat().st_size} bytes)")
     return out_dylib
 

@@ -20,3 +20,17 @@ No Apple software / Xcode / iPhoneOS SDK needed on Windows or Linux.
 ## Status
 Prototype on branch `win-linux-builder`. Proof title: Bakugan BLES00758.
 Guest compile proven; shell app + device dlopen proof pending.
+
+## Build game from ISO
+"Build game from ISO…" (or `python ps3native_app.py build <game.iso>`)
+runs inspect → extract → profile-hash verify → SELF decrypt → lift →
+serial guest compile → package into `app/output/<TITLE_ID>/`
+{guest.dylib, data/, build-manifest.json, INSTALL.txt}. Resumable:
+completed stages are skipped on re-run; your ISO is never modified.
+
+Still needed on the build machine (not bundled yet):
+- pinned ps3recomp checkout at `app/tools/ps3recomp`
+  (or env `PS3NATIVE_PS3RECOMP`)
+- SELF decryptor at `app/tools/self.mjs` + Node.js
+  (or env `PS3NATIVE_SELF_DECRYPTOR`), unless a decrypted
+  `EBOOT.elf` is placed next to `EBOOT.BIN`

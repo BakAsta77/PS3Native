@@ -25,6 +25,22 @@ def run_cli(argv: list[str]) -> int:
     if argv and argv[0] == "doctor":
         print(json.dumps(guest_build.doctor(), indent=2))
         return 0
+    if argv and argv[0] == "build":
+        # build <iso> [profile] -- full pipeline, resumable
+        if len(argv) < 2:
+            print("usage: ps3native_app.py build <game.iso> [profile.json]")
+            return 2
+        import pipeline
+        profile = Path(argv[2]) if len(argv) > 2 else ROOT / "profiles" / "BLES00758.json"
+        try:
+            manifest = pipeline.build_game(
+                Path(argv[1]), profile,
+                APP_DIR / "work", APP_DIR / "output")
+        except pipeline.PipelineBlocked as exc:
+            print(f"BLOCKED: {exc}")
+            return 1
+        print(json.dumps(manifest, indent=2))
+        return 0
     if argv and argv[0] == "demo":
         out = Path(argv[1]) if len(argv) > 1 else APP_DIR / "output" / "guest.dylib"
         guest_build.compile_guest([APP_DIR / "demo" / "guest_demo.c"], out)
@@ -53,8 +69,20 @@ def gui() -> int:
     def say(msg: str) -> None:
         root.after(0, lambda: (log.insert("end", msg + "\n"), log.see("end")))
 
+    busy = threading.Lock()
+
     def work(fn) -> None:
-        threading.Thread(target=lambda: _guard(fn), daemon=True).start()
+        # One job at a time: parallel builds would fight over the same
+        # work/output dirs and double-compile memory-heavy guest chunks.
+        if not busy.acquire(blocking=False):
+            say("Already working — wait for the current job to finish.")
+            return
+        def run() -> None:
+            try:
+                _guard(fn)
+            finally:
+                busy.release()
+        threading.Thread(target=run, daemon=True).start()
 
     def _guard(fn) -> None:
         try:
@@ -81,10 +109,31 @@ def gui() -> int:
             say(json.dumps(b.inspect_iso(Path(path)), indent=2, default=str))
         work(run)
 
+    def do_build_game() -> None:
+        path = filedialog.askopenfilename(title="Choose decrypted PS3 ISO",
+                                          filetypes=[("PS3 ISO", "*.iso"), ("All", "*.*")])
+        if not path:
+            return
+        def run() -> None:
+            import pipeline
+            try:
+                manifest = pipeline.build_game(
+                    Path(path), ROOT / "profiles" / "BLES00758.json",
+                    APP_DIR / "work", APP_DIR / "output", log=say)
+            except pipeline.PipelineBlocked as exc:
+                say(f"BLOCKED: {exc}")
+                return
+            say(f"Build complete: {manifest['titleId']} guest.dylib "
+                f"({manifest['guestBytes']} bytes) + data folder in "
+                f"{APP_DIR / 'output' / manifest['titleId']}")
+            say("Sign/install with your external signing app — see INSTALL.txt.")
+        work(run)
+
     bar = tk.Frame(root, bg=BG)
     bar.pack(fill="x", padx=28, pady=(0, 24))
     for label, fn, primary in [
-        ("▶  Build demo guest.dylib", lambda: work(do_demo), True),
+        ("▶  Build game from ISO…", do_build_game, True),
+        ("Build demo guest.dylib", lambda: work(do_demo), False),
         ("Check tools (doctor)", lambda: work(do_doctor), False),
         ("Inspect PS3 ISO…", do_inspect_iso, False),
     ]:
@@ -94,7 +143,7 @@ def gui() -> int:
                   fg="#14100a" if primary else TEXT,
                   activebackground=ACCENT, padx=18, pady=10).pack(side="left", padx=(0, 10))
 
-    say("Welcome. First run: Check tools, then Build demo guest.dylib.")
+    say("Welcome. Build game from ISO runs inspect → extract → verify → lift → compile → package (resumable).")
     say("Supported proof title: Bakugan BLES00758 (Europe). Bring your own dump.")
     root.mainloop()
     return 0

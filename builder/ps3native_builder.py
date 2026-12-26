@@ -238,7 +238,6 @@ def command_extract_iso(args: argparse.Namespace) -> int:
 
 
 def _run_stage(name: str, argv: list[str], log_path: Path) -> None:
-    print(f'[{name}] ' + ' '.join(argv))
     with log_path.open('w', encoding='utf-8') as log:
         result = subprocess.run(argv, stdout=log, stderr=subprocess.STDOUT, check=False)
     if result.returncode != 0:
@@ -246,56 +245,75 @@ def _run_stage(name: str, argv: list[str], log_path: Path) -> None:
         raise RuntimeError(f'{name} failed with exit {result.returncode}:\n{tail}')
 
 
-def command_lift(args: argparse.Namespace) -> int:
-    """Run the pinned ps3recomp PPU/SPU lifters on a verified EBOOT.elf.
+def lift_game(ps3recomp: Path, elf: Path, title_id: str, out: Path,
+              log=print) -> dict:
+    """Run pinned ps3recomp PPU/SPU lifters; raise on any failure.
 
     Generated guest code is game-derived: it stays in the private build
     directory and must never be committed to the public engine repo.
     """
-    tools = Path(args.ps3recomp) / 'tools'
+    tools = Path(ps3recomp) / 'tools'
     required = ['ppu_loader.py', 'ppu_lifter.py', 'gen_hle_nids.py',
                 'extract_spu_images.py', 'build_spu_workloads.py']
     missing = [name for name in required if not (tools / name).is_file()]
     if missing:
-        print(f'ps3recomp tools missing under {tools}: {", ".join(missing)}')
-        return 1
-    elf = Path(args.elf)
-    if not elf.is_file() or elf.read_bytes()[:4] != b'\x7fELF':
-        print(f'Not a decrypted ELF: {elf}')
-        return 1
-    out = Path(args.out)
+        raise RuntimeError(
+            f'ps3recomp tools missing under {tools}: {", ".join(missing)}')
+    elf = Path(elf)
+    if not elf.is_file():
+        raise RuntimeError(f'Not a decrypted ELF: {elf}')
+    with elf.open('rb') as handle:  # header only; ELF can be many MB
+        magic = handle.read(4)
+    if magic != b'\x7fELF':
+        raise RuntimeError(f'Not a decrypted ELF: {elf}')
+    out = Path(out)
     loader, recompiled = out / 'loader', out / 'recompiled'
     spu_images, spu = out / 'spu-images', out / 'spu'
     for directory in (loader, recompiled, spu_images, spu):
         directory.mkdir(parents=True, exist_ok=True)
     py = sys.executable
-    try:
-        _run_stage('ppu-loader', [py, str(tools / 'ppu_loader.py'), str(elf), '-o', str(loader)], out / 'ppu-loader.log')
-        _run_stage('ppu-lift', [py, str(tools / 'ppu_lifter.py'), str(elf),
-                                '--functions', str(loader / 'EBOOT.functions.json'),
-                                '--hle-stubs', str(loader / 'EBOOT.imports.json'),
-                                '--output', str(recompiled)], out / 'ppu-lift.log')
-        _run_stage('hle-nids', [py, str(tools / 'gen_hle_nids.py'), '--all',
-                                '--out', str(recompiled / 'ppu_hle_nids.cpp')], out / 'hle-nids.log')
-        _run_stage('spu-extract', [py, str(tools / 'extract_spu_images.py'), str(elf),
-                                   '-o', str(spu_images)], out / 'spu-extract.log')
-        _run_stage('spu-lift', [py, str(tools / 'build_spu_workloads.py'),
-                                '--images', str(spu_images), '--lifted', str(spu),
-                                '--out', str(spu / 'spu_workloads.c'),
-                                '--register-fn', f'ps3native_{args.title_id.lower()}_spu_register_all',
-                                '--constructor', '--title', args.title_id], out / 'spu-lift.log')
-    except RuntimeError as exc:
-        print(exc)
-        return 1
+    stages = [
+        ('ppu-loader', [py, str(tools / 'ppu_loader.py'), str(elf),
+                        '-o', str(loader)]),
+        ('ppu-lift', [py, str(tools / 'ppu_lifter.py'), str(elf),
+                      '--functions', str(loader / 'EBOOT.functions.json'),
+                      '--hle-stubs', str(loader / 'EBOOT.imports.json'),
+                      '--output', str(recompiled)]),
+        ('hle-nids', [py, str(tools / 'gen_hle_nids.py'), '--all',
+                      '--out', str(recompiled / 'ppu_hle_nids.cpp')]),
+        ('spu-extract', [py, str(tools / 'extract_spu_images.py'), str(elf),
+                         '-o', str(spu_images)]),
+        ('spu-lift', [py, str(tools / 'build_spu_workloads.py'),
+                      '--images', str(spu_images), '--lifted', str(spu),
+                      '--out', str(spu / 'spu_workloads.c'),
+                      '--register-fn',
+                      f'ps3native_{title_id.lower()}_spu_register_all',
+                      '--constructor', '--title', title_id]),
+    ]
+    for name, argv in stages:
+        log(f'[lift:{name}] ' + ' '.join(argv))
+        _run_stage(name, argv, out / f'{name}.log')
     manifest = {
-        'titleId': args.title_id,
+        'titleId': title_id,
         'elf': str(elf),
         'elfSha256': sha256_file(elf),
-        'ppuChunks': sorted(path.name for path in recompiled.glob('ppu_recomp_*.cpp')),
+        'ppuChunks': sorted(path.name
+                            for path in recompiled.glob('ppu_recomp_*.cpp')),
         'spuImages': sorted(path.name for path in spu_images.glob('*.elf')),
         'privateGuestCode': True,
     }
-    (out / 'lift-manifest.json').write_text(json.dumps(manifest, indent=2) + '\n', encoding='utf-8')
+    (out / 'lift-manifest.json').write_text(
+        json.dumps(manifest, indent=2) + '\n', encoding='utf-8')
+    return manifest
+
+
+def command_lift(args: argparse.Namespace) -> int:
+    try:
+        manifest = lift_game(Path(args.ps3recomp), Path(args.elf),
+                             args.title_id, Path(args.out))
+    except (OSError, RuntimeError) as exc:
+        print(exc)
+        return 1
     print(json.dumps(manifest, indent=2))
     return 0
 

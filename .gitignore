@@ -23,3 +23,7 @@ lifted/
 
 __pycache__/
 output/
+
+# App pipeline private work dir (extracted/lifted game material).
+app/work/
+app/tools/ps3recomp/

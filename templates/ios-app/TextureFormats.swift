@@ -1,0 +1,205 @@
+import Foundation
+import Metal
+
+/// RSX (cellGcm) texture format -> MTLPixelFormat mapping.
+///
+/// Hard rule, learned from the upstream Bakugan shell crash on iPhone 12
+/// (A14) / iOS 27: NEVER hand Metal a pixel format the device does not
+/// support. Their texture upload passed raw MTLPixelFormat 134 (bc3RGBA,
+/// i.e. DXT5) and 152 (bc7RGBAUnorm); A14 does not support BC formats, so
+/// MTLTextureDescriptor validation aborted the whole app (signal 6).
+///
+/// A14 (Apple7 family) texture support, for reference:
+/// - Supported: rgba8/bgra8, r8, rg8, r16/rg16/rgba16 float+unorm,
+///   b5g6r5 / a1bgr5 / abgr4 packed 16-bit, depth32Float,
+///   depth32Float_stencil8, ASTC, ETC2/EAC, PVRTC.
+/// - NOT supported: BC1-BC7 (DXT1/3/5 and friends). BC arrived on iOS
+///   with A17 Pro-class silicon (Apple9 family); it is long-standing on
+///   macOS. On A14, DXT data must be CPU-decoded (or transcoded to ASTC)
+///   into rgba8Unorm before upload.
+///
+/// This mapper therefore returns a *plan*: the Metal format to allocate
+/// plus whether the guest bytes need CPU conversion first. Unknown or
+/// unsupported formats fall back to .rgba8Unorm with a log line instead
+/// of crashing.
+enum RSXTextureFormat: UInt8 {
+    // Base cellGcm format codes. The LN (0x20, linear) and SZ (0x40,
+    // swizzled) layout bits are masked off before lookup; layout is the
+    // caller's problem, format identity is ours.
+    case b8 = 0x81            // CELL_GCM_TEXTURE_B8 (luminance-ish 8-bit)
+    case a1r5g5b5 = 0x82      // CELL_GCM_TEXTURE_A1R5G5B5
+    case a4r4g4b4 = 0x83      // CELL_GCM_TEXTURE_A4R4G4B4
+    case r5g6b5 = 0x84        // CELL_GCM_TEXTURE_R5G6B5
+    case a8r8g8b8 = 0x85      // CELL_GCM_TEXTURE_A8R8G8B8
+    case dxt1 = 0x86          // CELL_GCM_TEXTURE_DXT1 (BC1)
+    case dxt3 = 0x87          // CELL_GCM_TEXTURE_DXT3 (BC2)
+    case dxt5 = 0x88          // CELL_GCM_TEXTURE_DXT5 (BC3)
+    case g8b8 = 0x8B          // CELL_GCM_TEXTURE_G8B8 (RG 8-bit)
+    case r6g5b5 = 0x8F        // CELL_GCM_TEXTURE_R6G5B5 (no exact Metal twin)
+    case depth24D8 = 0x90     // CELL_GCM_TEXTURE_DEPTH24_D8
+    case depth24D8Float = 0x91
+    case depth16 = 0x92       // CELL_GCM_TEXTURE_DEPTH16
+    case x16 = 0x94           // CELL_GCM_TEXTURE_X16 (R16)
+    case y16x16 = 0x95        // CELL_GCM_TEXTURE_Y16_X16 (RG16)
+    case r5g5b5a1 = 0x97      // CELL_GCM_TEXTURE_R5G5B5A1
+
+    /// Strip CELL_GCM_TEXTURE_LN (0x20) / _SZ (0x40) layout bits.
+    static func fromRaw(_ raw: UInt8) -> RSXTextureFormat? {
+        RSXTextureFormat(rawValue: raw & ~0x60)
+    }
+}
+
+struct TextureFormatPlan {
+    /// Format that is safe to put in an MTLTextureDescriptor on this device.
+    let metalFormat: MTLPixelFormat
+    /// True when guest bytes must be converted/decoded on CPU before upload
+    /// (DXT on non-BC hardware, packed formats without a Metal twin, ...).
+    let needsCPUConversion: Bool
+    /// Human-readable note for the log; empty when the mapping is exact.
+    let note: String
+}
+
+enum TextureFormats {
+    /// The only fallback we ever use. Universally supported for sampling
+    /// and rendering on every Metal device.
+    static let fallback: MTLPixelFormat = .rgba8Unorm
+
+    /// BC (DXT) sampling: macOS always; iOS only on A17 Pro-class
+    /// (Apple9) and later. A14 is Apple7 -> false, which is exactly the
+    /// case that crashed upstream. When in doubt, answer false: CPU
+    /// decode is slower, crashing is worse.
+    static func deviceSupportsBC(_ device: MTLDevice) -> Bool {
+        #if os(macOS)
+        return true
+        #else
+        return device.supportsFamily(.apple9)
+        #endif
+    }
+
+    /// Map an RSX format to a device-safe plan. Never returns an invalid
+    /// or unsupported MTLPixelFormat; logs every fallback/conversion.
+    static func plan(
+        for format: RSXTextureFormat?,
+        device: MTLDevice,
+        log: (String) -> Void = { _ in }
+    ) -> TextureFormatPlan {
+        guard let format else {
+            log("[tex] unknown RSX format -> fallback rgba8Unorm (CPU convert)")
+            return TextureFormatPlan(
+                metalFormat: fallback, needsCPUConversion: true,
+                note: "unknown RSX format"
+            )
+        }
+
+        switch format {
+        case .a8r8g8b8:
+            // Guest bytes are A,R,G,B big-endian words; as little-endian
+            // memory that is B,G,R,A, which is exactly bgra8Unorm.
+            return exact(.bgra8Unorm)
+        case .b8:
+            return exact(.r8Unorm)
+        case .g8b8:
+            return exact(.rg8Unorm)
+        case .x16:
+            return exact(.r16Unorm)
+        case .y16x16:
+            return exact(.rg16Unorm)
+        case .r5g6b5:
+            // Metal's b5g6r5Unorm matches RSX R5G6B5 bit order in LE memory.
+            return exact(.b5g6r5Unorm)
+        case .a1r5g5b5, .r5g5b5a1:
+            return exact(.a1bgr5Unorm)
+        case .a4r4g4b4:
+            return exact(.abgr4Unorm)
+        case .r6g5b5:
+            log("[tex] R6G5B5 has no Metal twin -> rgba8Unorm (CPU convert)")
+            return TextureFormatPlan(
+                metalFormat: fallback, needsCPUConversion: true,
+                note: "R6G5B5 expanded on CPU"
+            )
+        case .dxt1, .dxt3, .dxt5:
+            if deviceSupportsBC(device) {
+                switch format {
+                case .dxt1: return exact(.bc1RGBA)
+                case .dxt3: return exact(.bc2RGBA)
+                default: return exact(.bc3RGBA)
+                }
+            }
+            log("[tex] \(format) BC unsupported on this GPU -> rgba8Unorm (CPU DXT decode)")
+            return TextureFormatPlan(
+                metalFormat: fallback, needsCPUConversion: true,
+                note: "DXT CPU-decoded; BC unsupported on this device"
+            )
+        case .depth16:
+            // No 16-bit depth sampling format guarantee across iOS GPUs;
+            // depth32Float is the safe common denominator.
+            log("[tex] DEPTH16 -> depth32Float")
+            return TextureFormatPlan(
+                metalFormat: .depth32Float, needsCPUConversion: true,
+                note: "depth widened to 32-bit float"
+            )
+        case .depth24D8, .depth24D8Float:
+            // depth24Unorm_stencil8 does not exist on iOS GPUs (macOS
+            // only); passing it is another validation-abort trap.
+            log("[tex] DEPTH24_D8 -> depth32Float_stencil8")
+            return TextureFormatPlan(
+                metalFormat: .depth32FloatStencil8, needsCPUConversion: true,
+                note: "depth24+stencil widened"
+            )
+        }
+    }
+
+    /// Validate a descriptor before allocation. Returns false (and logs)
+    /// instead of letting Metal abort the process on an invalid format,
+    /// zero size, or unsupported sample count.
+    static func validate(
+        _ descriptor: MTLTextureDescriptor,
+        device: MTLDevice,
+        log: (String) -> Void = { _ in }
+    ) -> Bool {
+        guard descriptor.pixelFormat != .invalid else {
+            log("[tex] descriptor pixelFormat invalid; refusing allocation")
+            return false
+        }
+        guard descriptor.width > 0, descriptor.height > 0 else {
+            log("[tex] descriptor size \(descriptor.width)x\(descriptor.height); refusing")
+            return false
+        }
+        if descriptor.textureType == .type2DMultisample,
+           !device.supportsTextureSampleCount(descriptor.sampleCount) {
+            log("[tex] sampleCount \(descriptor.sampleCount) unsupported; refusing")
+            return false
+        }
+        return true
+    }
+
+    /// Allocate a texture for an RSX format, or nil with a log line.
+    /// This is the only texture-creation entry point the shell should use.
+    static func makeTexture(
+        format: RSXTextureFormat?,
+        width: Int,
+        height: Int,
+        device: MTLDevice,
+        log: (String) -> Void = { _ in }
+    ) -> (texture: MTLTexture, plan: TextureFormatPlan)? {
+        let plan = plan(for: format, device: device, log: log)
+        let descriptor = MTLTextureDescriptor.texture2DDescriptor(
+            pixelFormat: plan.metalFormat,
+            width: max(1, width),
+            height: max(1, height),
+            mipmapped: false
+        )
+        descriptor.usage = [.shaderRead, .renderTarget]
+        descriptor.storageMode = .shared
+        guard validate(descriptor, device: device, log: log),
+              let texture = device.makeTexture(descriptor: descriptor) else {
+            log("[tex] makeTexture failed for \(plan.metalFormat); returning nil")
+            return nil
+        }
+        return (texture, plan)
+    }
+
+    private static func exact(_ format: MTLPixelFormat) -> TextureFormatPlan {
+        TextureFormatPlan(metalFormat: format, needsCPUConversion: false, note: "")
+    }
+}

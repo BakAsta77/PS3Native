@@ -29,7 +29,10 @@ struct MetalProofView: UIViewRepresentable {
         private var frame: Float = 0
 
         func configure(device: MTLDevice?) {
-            guard let device else { return }
+            guard let device else {
+                NSLog("[metal] no MTLDevice; proof view disabled")
+                return
+            }
             commandQueue = device.makeCommandQueue()
 
             let source = """
@@ -70,9 +73,11 @@ struct MetalProofView: UIViewRepresentable {
                 let descriptor = MTLRenderPipelineDescriptor()
                 descriptor.vertexFunction = library.makeFunction(name: "psnative_vertex")
                 descriptor.fragmentFunction = library.makeFunction(name: "psnative_fragment")
+                // bgra8Unorm: universally supported drawable format (see TextureFormats)
                 descriptor.colorAttachments[0].pixelFormat = .bgra8Unorm
                 pipeline = try device.makeRenderPipelineState(descriptor: descriptor)
             } catch {
+                NSLog("[metal] pipeline creation failed: %@", String(describing: error))
                 pipeline = nil
             }
         }

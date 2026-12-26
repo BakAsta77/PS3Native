@@ -25,7 +25,7 @@ final class AudioProof: ObservableObject {
 
             let sampleRate = 48_000.0
             let duration = 0.35
-            let frameCount = AVAudioFrameCount(sampleRate * duration)
+            let frameCount = AVAudioFrameCount(max(1, sampleRate * duration))
             guard let format = AVAudioFormat(standardFormatWithSampleRate: sampleRate, channels: 1),
                   let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: frameCount),
                   let samples = buffer.floatChannelData?[0] else {

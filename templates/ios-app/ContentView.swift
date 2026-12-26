@@ -7,6 +7,7 @@ private func psnativeSyntheticProofStatus() -> Int32
 
 struct ContentView: View {
     @StateObject private var audio = AudioProof()
+    @StateObject private var guest = GuestLoader()
     @State private var proofStatus: Int32?
     @State private var controllerName = "No controller detected"
     @State private var pressedButton = "None"
@@ -25,6 +26,7 @@ struct ContentView: View {
                 VStack(alignment: .leading, spacing: 20) {
                     header
                     proofPanel
+                    guestPanel
                     metalPanel
                     inputPanel
                     devicePanel
@@ -103,6 +105,38 @@ struct ContentView: View {
                     .font(.footnote)
                     .foregroundStyle(.red)
             }
+        }
+    }
+
+    private var guestPanel: some View {
+        panelView(title: "Guest module", systemImage: "shippingbox.fill") {
+            Text(guest.statusText)
+                .foregroundStyle(.white.opacity(0.82))
+            Text("Copy guest.dylib into Files \u{2192} On My iPhone \u{2192} PS3Native, signed with the same team as this shell.")
+                .font(.footnote)
+                .foregroundStyle(.white.opacity(0.68))
+            HStack(spacing: 12) {
+                Button(action: { guest.load(); syncGuestLog() }) {
+                    Label("LOAD GUEST", systemImage: "arrow.down.doc.fill")
+                        .font(.headline.weight(.black))
+                        .frame(maxWidth: .infinity, minHeight: 52)
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(accent)
+                Button(action: { guest.runEntry(); syncGuestLog() }) {
+                    Label("RUN ENTRY", systemImage: "play.fill")
+                        .font(.headline.weight(.bold))
+                        .frame(maxWidth: .infinity, minHeight: 52)
+                }
+                .buttonStyle(.bordered)
+                .tint(.white)
+            }
+        }
+    }
+
+    private func syncGuestLog() {
+        for line in guest.logLines.suffix(4) where logLines.last != line {
+            appendLog(line)
         }
     }
 
@@ -193,7 +227,7 @@ struct ContentView: View {
         Label(title, systemImage: systemImage)
             .font(.caption.weight(.bold))
             .padding(.horizontal, 12)
-            .frame(minHeight: 32)
+            .frame(minHeight: 44)
             .background(.white.opacity(0.09), in: Capsule())
             .foregroundStyle(.white)
     }
@@ -216,6 +250,9 @@ struct ContentView: View {
                             UIImpactFeedbackGenerator(style: .light).impactOccurred()
                             appendLog("Touch button pressed: \(name)")
                         }
+                    }
+                    .onEnded { _ in
+                        if pressedButton == name { pressedButton = "None" }
                     }
             )
             .accessibilityLabel("\(name) touch button")
