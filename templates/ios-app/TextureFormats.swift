@@ -133,7 +133,8 @@ enum TextureFormats {
         log("[tex] \(format) -> ASTC 4x4 transcode plan "
             + "(encoder pending; CPU decode until then)")
         return TextureFormatPlan(
-            metalFormat: MTLPixelFormat(rawValue: 186)! // astc_4x4_LDR, needsCPUConversion: true,
+            metalFormat: MTLPixelFormat(rawValue: 186)!, // astc_4x4_LDR
+            needsCPUConversion: true,
             conversion: .astcTranscode(blockWidth: 4, blockHeight: 4),
             note: "DXT transcoded to ASTC 4x4; BC unsupported here"
         )
