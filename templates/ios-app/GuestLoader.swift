@@ -3,9 +3,10 @@ import Darwin
 import Foundation
 
 /// Loads the per-game guest module (`guest.dylib`) produced by the
-/// PS3Native desktop builder, from the app's Documents folder
-/// (Files -> On My iPhone -> PS3Native), optionally in a `guest/`
-/// subfolder. Signing is external: the dylib must be re-signed with the
+/// PS3Native desktop builder. One-Build IPAs carry it inside the app
+/// bundle; Documents (Files -> On My iPhone -> PS3Native, optionally
+/// a `guest/` subfolder) remains as a manual fallback.
+/// Signing is external: the dylib must be re-signed with the
 /// same team as the shell or dyld/library validation will refuse it,
 /// which surfaces here as a dlopen error string, never a crash.
 ///
@@ -34,22 +35,26 @@ final class GuestLoader: ObservableObject {
     var statusText: String {
         switch status {
         case .notLoaded: return "Guest not loaded yet"
-        case .missing: return "guest.dylib not found in Documents"
+        case .missing: return "guest.dylib not found in bundle or Documents"
         case .failed(let why): return "Guest load failed: \(why)"
         case .loaded(let name): return "Guest loaded: \(name)"
         case .entryRan(let code): return "Guest entry returned \(code)"
         }
     }
 
-    /// Candidate locations, in order. Documents root first (where Files
-    /// drops things), then a guest/ subfolder for tidy installs.
+    /// Candidate locations, in order: app bundle first (one-Build IPA
+    /// carries guest.dylib inside Payload/<App>.app, signed together
+    /// with the shell), then Documents root (where Files drops
+    /// things), then a guest/ subfolder for tidy manual installs.
     static func candidateURLs() -> [URL] {
+        var urls = [Bundle.main.bundleURL
+            .appendingPathComponent("guest.dylib")]
         let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)
-        guard let root = docs.first else { return [] }
-        return [
-            root.appendingPathComponent("guest.dylib"),
-            root.appendingPathComponent("guest/guest.dylib"),
-        ]
+        if let root = docs.first {
+            urls.append(root.appendingPathComponent("guest.dylib"))
+            urls.append(root.appendingPathComponent("guest/guest.dylib"))
+        }
+        return urls
     }
 
     /// Attempt to load the guest. Safe to call repeatedly; a previous

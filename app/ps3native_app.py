@@ -1202,9 +1202,14 @@ def gui() -> int:
             except pipeline.PipelineBlocked as exc:
                 say(f"BLOCKED: {exc}")
                 return
-            say(f"Build complete: {manifest['titleId']} guest.dylib "
-                f"({manifest['guestBytes']} bytes) + data folder in "
-                f"{APP_DIR / 'output' / manifest['titleId']}")
+            if manifest.get("ipa"):
+                say(f"Build complete: {manifest['ipa']} + data folder "
+                    f"in {APP_DIR / 'output' / manifest['titleId']}")
+            else:
+                say(f"Build complete: {manifest['titleId']} guest.dylib "
+                    f"({manifest['guestBytes']} bytes) + data folder in "
+                    f"{APP_DIR / 'output' / manifest['titleId']} "
+                    "(no IPA — see warning above)")
             say("Sign/install with your external signing app — "
                 "see INSTALL.txt.")
         work(run, "Building game…", building=True, token=token)

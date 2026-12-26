@@ -1,4 +1,4 @@
-"""Real game build pipeline: ISO -> guest.dylib + data folder.
+"""Real game build pipeline: ISO -> IPA + guest.dylib + data folder.
 
 Stages (each logged via callback, resumable via a state file):
   inspect -> extract -> verify profile hash -> decrypt SELF (if needed)
@@ -20,6 +20,7 @@ import subprocess
 _NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 import sys
 import time
+import zipfile
 from pathlib import Path
 
 APP_DIR = Path(__file__).resolve().parent
@@ -78,6 +79,140 @@ def find_self_decryptor(explicit: Path | None = None) -> Path | None:
         if cand.is_file():
             return cand
     return None
+
+
+SHELL_IPA_NAME = "PS3Native-shell.ipa"
+
+
+def find_shell_ipa(explicit: Path | None = None) -> Path | None:
+    """Locate the prebuilt unsigned shell IPA bundled with the app.
+
+    The shell is built once in macOS CI and shipped in the app zip at
+    app/shell/PS3Native-shell.ipa; the user's machine never builds it.
+    Returns None when absent (package stage then outputs guest+data
+    only, with a clear warning) instead of failing the whole build."""
+    candidates = []
+    if explicit:
+        candidates.append(Path(explicit))
+    if os.environ.get("PS3NATIVE_SHELL_IPA"):
+        candidates.append(Path(os.environ["PS3NATIVE_SHELL_IPA"]))
+    candidates.append(APP_DIR / "shell" / SHELL_IPA_NAME)
+    for cand in candidates:
+        if cand.is_file():
+            return cand
+    return None
+
+
+def _package_ipa(shell_ipa: Path, guest: Path, output: Path,
+                 title_id: str, log, cancel_token=None) -> Path:
+    """Insert guest.dylib into the shell IPA -> <TITLE>-PS3Native.ipa.
+
+    Copies only Payload/<App>.app entries, preserving entry order,
+    compression type and unix permissions (the app binary's executable
+    bit must survive). An existing guest.dylib entry is replaced in
+    place. No signing: the external signer signs the finished IPA.
+    Written to a temp file and atomically renamed, so a cancelled or
+    failed package never leaves a half-written IPA behind.
+    Raises ValueError/BadZipFile/OSError on an unusable shell."""
+    final = output / f"{title_id}-PS3Native.ipa"
+    tmp = output / f".{title_id}-PS3Native.ipa.tmp"
+    with zipfile.ZipFile(shell_ipa) as zin:
+        infos = zin.infolist()
+        app_roots = set()
+        for info in infos:
+            parts = info.filename.split("/")
+            if len(parts) >= 2 and parts[0] == "Payload" \
+                    and parts[1].endswith(".app"):
+                app_roots.add(parts[1])
+        if len(app_roots) != 1:
+            raise ValueError(
+                f"shell IPA must contain exactly one Payload/*.app, "
+                f"found {sorted(app_roots) or 'none'}")
+        app = app_roots.pop()
+        guest_entry = f"Payload/{app}/guest.dylib"
+        prefix = f"Payload/{app}/"
+        guest_written = False
+        seen: set[str] = set()
+        try:
+            with zipfile.ZipFile(tmp, "w", zipfile.ZIP_DEFLATED) as zout:
+                for info in infos:
+                    if cancel_token is not None:
+                        cancel_token.check()
+                    name = info.filename
+                    if not (name in ("Payload/", prefix.rstrip("/"))
+                            or name.startswith(prefix)):
+                        continue  # drop iTunesMetadata, __MACOSX, etc.
+                    if name in seen:
+                        continue  # duplicate entry: first copy wins
+                    seen.add(name)
+                    parts = name.split("/")
+                    if name.startswith("/") or ".." in parts \
+                            or "\\" in name:
+                        raise ValueError(f"unsafe entry in shell IPA: {name!r}")
+                    # Preserve order/compression/permissions; drop extra
+                    # fields (stale zip64 sizes) and comments.
+                    entry = zipfile.ZipInfo(name, date_time=info.date_time)
+                    entry.compress_type = info.compress_type
+                    entry.external_attr = info.external_attr
+                    entry.internal_attr = info.internal_attr
+                    entry.create_system = info.create_system
+                    if name == guest_entry:
+                        entry.compress_type = zipfile.ZIP_DEFLATED
+                        with guest.open("rb") as src, \
+                                zout.open(entry, "w") as dst:
+                            shutil.copyfileobj(src, dst, 1024 * 1024)
+                        guest_written = True
+                    elif name.endswith("/"):
+                        zout.writestr(entry, b"")
+                    else:
+                        with zin.open(info) as src, \
+                                zout.open(entry, "w") as dst:
+                            shutil.copyfileobj(src, dst, 1024 * 1024)
+                if not guest_written:
+                    entry = zipfile.ZipInfo(guest_entry)
+                    entry.compress_type = zipfile.ZIP_DEFLATED
+                    entry.external_attr = 0o755 << 16
+                    entry.create_system = 3
+                    with guest.open("rb") as src, \
+                            zout.open(entry, "w") as dst:
+                        shutil.copyfileobj(src, dst, 1024 * 1024)
+        except BaseException:
+            tmp.unlink(missing_ok=True)
+            raise
+    tmp.replace(final)
+    log(f"[package] IPA: {final} "
+        f"({final.stat().st_size / 2**20:.1f} MiB, guest inside {app})")
+    return final
+
+
+def _install_text(title_id: str, ipa_name: str | None) -> str:
+    if ipa_name:
+        return (
+            f"PS3Native output — {title_id}\n"
+            "==========================\n\n"
+            f"1. Sign {ipa_name} with your external signing app "
+            "(Impactor, Sideloadly, AltStore/SideStore, ESign), "
+            "preserving the extended-virtual-addressing and "
+            "increased-memory-limit entitlements. PS3Native itself "
+            "never signs and never handles Apple IDs.\n"
+            "2. Install the signed IPA on your iPhone/iPad.\n"
+            "3. Copy the CONTENTS of the data folder (PS3_GAME, "
+            "dev_hdd0, savedata) into the app's folder in Files "
+            "(On My iPhone -> PS3Native). Do not rename anything.\n"
+            "4. Launch the game from the shell launcher.\n")
+    return (
+        f"PS3Native output — {title_id}\n"
+        "==========================\n\n"
+        "No IPA was produced: the prebuilt shell was missing "
+        "(app/shell/PS3Native-shell.ipa). guest.dylib + data/ are "
+        "complete. Add the shell IPA there and run Build again — "
+        "completed stages are skipped, only packaging re-runs.\n\n"
+        "Then: sign the IPA with your external signing app "
+        "(Impactor, Sideloadly, AltStore/SideStore, ESign) preserving "
+        "the extended-virtual-addressing and increased-memory-limit "
+        "entitlements, install it, copy the CONTENTS of data/ "
+        "(PS3_GAME, dev_hdd0, savedata) into the app's folder in "
+        "Files (On My iPhone -> PS3Native), and launch.\n")
 
 
 class _State:
@@ -170,6 +305,7 @@ def build_game(iso: Path, profile_path: Path, work_dir: Path,
                out_root: Path, log=print,
                ps3recomp: Path | None = None,
                self_decryptor: Path | None = None,
+               shell_ipa: Path | None = None,
                cancel_token=None) -> dict:
     """Run the full pipeline. Returns manifest dict. Raises
     PipelineBlocked with a user-actionable message when a tool/input
@@ -331,6 +467,36 @@ def build_game(iso: Path, profile_path: Path, work_dir: Path,
                          log, cancel_token=cancel_token)
     (data_dir / "dev_hdd0").mkdir(parents=True, exist_ok=True)
     (data_dir / "savedata").mkdir(parents=True, exist_ok=True)
+    # One Build = IPA + data: insert the guest into the prebuilt shell
+    # bundled with the app. Missing/broken shell must not waste the
+    # compile: warn clearly, keep guest+data, drop any stale IPA from
+    # an earlier run so an old guest is never installed by mistake.
+    ipa_final = output / f"{title_id}-PS3Native.ipa"
+    ipa_name: str | None = None
+    ipa_error: str | None = None
+    shell = find_shell_ipa(shell_ipa)
+    if shell is None:
+        ipa_error = "shell IPA missing"
+        log("[package] WARNING: prebuilt shell not found at "
+            f"app/shell/{SHELL_IPA_NAME} — outputting guest.dylib + "
+            "data only, no IPA. Add the shell there and Build again; "
+            "compile is cached, only packaging re-runs.")
+    else:
+        try:
+            _package_ipa(shell, guest, output, title_id, log,
+                         cancel_token=cancel_token)
+            ipa_name = ipa_final.name
+        except BuildCancelled:
+            raise  # cancel is not a packaging failure; never swallow it
+        except (OSError, ValueError, zipfile.BadZipFile,
+                zipfile.LargeZipFile) as exc:
+            ipa_error = f"shell IPA unusable: {exc}"
+            log(f"[package] WARNING: could not package IPA from "
+                f"{shell}: {exc} — guest.dylib + data are complete; "
+                "replace the shell and Build again (compile cached).")
+    if ipa_name is None and ipa_final.is_file():
+        ipa_final.unlink()
+        log("[package] removed stale IPA from an earlier run")
     manifest = {
         "builder": "PS3Native desktop app pipeline",
         "titleId": title_id,
@@ -338,6 +504,9 @@ def build_game(iso: Path, profile_path: Path, work_dir: Path,
         "appVersion": profile["appVersion"],
         "profileStatus": profile["status"],
         "executables": results,
+        "ipa": ipa_name,
+        "ipaBytes": ipa_final.stat().st_size if ipa_name else None,
+        "ipaSha256": builder.sha256_file(ipa_final) if ipa_name else None,
         "guestDylib": "guest.dylib",
         "guestBytes": guest.stat().st_size,
         "guestSha256": builder.sha256_file(guest),
@@ -346,20 +515,13 @@ def build_game(iso: Path, profile_path: Path, work_dir: Path,
                    "PS3Native never signs",
         "stagesDone": sorted(set(state.done) | {"package"}),
     }
+    if ipa_error:
+        manifest["ipaError"] = ipa_error
     (output / "build-manifest.json").write_text(
         json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
     (output / "INSTALL.txt").write_text(
-        f"PS3Native output — {title_id}\n"
-        "==========================\n\n"
-        "1. Put guest.dylib into the PS3Native shell app package.\n"
-        "2. Sign and install with your external signing app "
-        "(Impactor, Sideloadly, AltStore/SideStore, ESign), preserving "
-        "the extended-virtual-addressing and increased-memory-limit "
-        "entitlements. PS3Native itself never signs.\n"
-        "3. Copy the data folder to the app's Documents folder; "
-        "do not rename it.\n"
-        "4. Launch the game from the shell launcher.\n",
-        encoding="utf-8")
-    state.mark("package", {"output": str(output)})
-    log(f"[package] done: {output}")
+        _install_text(title_id, ipa_name), encoding="utf-8")
+    state.mark("package", {"output": str(output), "ipa": ipa_name})
+    log(f"[package] done: {output}"
+        + (f" ({ipa_name} + data/)" if ipa_name else " (guest + data/)"))
     return manifest

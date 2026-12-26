@@ -4,6 +4,7 @@ import sys
 import tempfile
 import unittest
 import unittest.mock
+import zipfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -84,6 +85,7 @@ class PipelineTests(unittest.TestCase):
         self.tmp.cleanup()
 
     def build(self, **kw):
+        kw.setdefault("shell_ipa", self.base / "no-shell.ipa")
         return pipeline.build_game(self.iso, self.profile, self.work,
                                    self.out, log=self.logs.append, **kw)
 
@@ -99,6 +101,11 @@ class PipelineTests(unittest.TestCase):
             EBOOT_BIN)
         self.assertTrue((title_out / "data/dev_hdd0").is_dir())
         self.assertIn("external", (title_out / "INSTALL.txt").read_text())
+        # Missing shell: guest+data still produced, no IPA, clear warning.
+        self.assertIsNone(manifest["ipa"])
+        self.assertFalse((title_out / "BLES00758-PS3Native.ipa").exists())
+        self.assertIn("WARNING: prebuilt shell not found",
+                      "\n".join(self.logs))
         saved = json.loads((title_out / "build-manifest.json").read_text())
         self.assertEqual(saved["titleId"], "BLES00758")
         # User dump untouched.
@@ -160,3 +167,111 @@ class GuestSourcesTests(unittest.TestCase):
             mtime = srcs[-1].stat().st_mtime
             pipeline._guest_sources(root / "recompiled", root / "spu", root)
             self.assertEqual(srcs[-1].stat().st_mtime, mtime)
+
+
+def make_shell_ipa(path: Path, guest: bytes | None = None) -> None:
+    """Synthetic unsigned shell IPA like the macOS CI artifact."""
+    with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as z:
+        z.writestr("Payload/", b"")
+        z.writestr("Payload/PS3Native.app/", b"")
+        info = zipfile.ZipInfo("Payload/PS3Native.app/PS3Native")
+        info.external_attr = 0o755 << 16
+        info.create_system = 3
+        z.writestr(info, b"\xcf\xfa\xed\xfeshell-binary")
+        z.writestr("Payload/PS3Native.app/Info.plist", b"<plist/>")
+        if guest is not None:
+            z.writestr("Payload/PS3Native.app/guest.dylib", guest)
+        z.writestr("iTunesMetadata.plist", b"drop-me")
+        z.writestr("__MACOSX/._junk", b"drop-me-too")
+
+
+class IpaPackageTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.base = Path(self.tmp.name)
+        self.guest = self.base / "guest.dylib"
+        self.guest.write_bytes(b"\xcf\xfa\xed\xfeguest-bytes" * 100)
+        self.out = self.base / "output"
+        self.out.mkdir()
+        self.logs: list[str] = []
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_package_inserts_guest_preserving_order_and_perms(self):
+        shell = self.base / "shell.ipa"
+        make_shell_ipa(shell)
+        ipa = pipeline._package_ipa(shell, self.guest, self.out,
+                                    "BLES00758", self.logs.append)
+        self.assertEqual(ipa.name, "BLES00758-PS3Native.ipa")
+        with zipfile.ZipFile(ipa) as z:
+            names = z.namelist()
+            self.assertEqual(names, [
+                "Payload/", "Payload/PS3Native.app/",
+                "Payload/PS3Native.app/PS3Native",
+                "Payload/PS3Native.app/Info.plist",
+                "Payload/PS3Native.app/guest.dylib"])
+            self.assertEqual(z.read("Payload/PS3Native.app/guest.dylib"),
+                             self.guest.read_bytes())
+            binary = z.getinfo("Payload/PS3Native.app/PS3Native")
+            self.assertEqual(binary.external_attr >> 16, 0o755)
+        self.assertIn("[package] IPA:", "\n".join(self.logs))
+
+    def test_package_replaces_existing_guest_in_place(self):
+        shell = self.base / "shell.ipa"
+        make_shell_ipa(shell, guest=b"old-guest")
+        ipa = pipeline._package_ipa(shell, self.guest, self.out,
+                                    "BLES00758", self.logs.append)
+        with zipfile.ZipFile(ipa) as z:
+            names = z.namelist()
+            self.assertEqual(names.count(
+                "Payload/PS3Native.app/guest.dylib"), 1)
+            self.assertEqual(z.read("Payload/PS3Native.app/guest.dylib"),
+                             self.guest.read_bytes())
+
+    def test_package_rejects_shell_without_app(self):
+        shell = self.base / "shell.ipa"
+        with zipfile.ZipFile(shell, "w") as z:
+            z.writestr("readme.txt", b"not an ipa")
+        with self.assertRaises(ValueError):
+            pipeline._package_ipa(shell, self.guest, self.out,
+                                  "BLES00758", self.logs.append)
+        self.assertFalse((self.out / "BLES00758-PS3Native.ipa").exists())
+
+    @unittest.skipUnless(guest_build.doctor()["ready"], "LLVM not installed")
+    def test_full_pipeline_with_shell_produces_ipa_and_data(self):
+        base = self.base
+        iso = base / "bakugan.iso"
+        make_iso(iso)
+        profile = base / "profile.json"
+        make_profile(profile)
+        shell = base / "PS3Native-shell.ipa"
+        make_shell_ipa(shell)
+        logs: list[str] = []
+        manifest = pipeline.build_game(
+            iso, profile, base / "work", base / "output",
+            log=logs.append, ps3recomp=make_fake_ps3recomp(base / "ps3recomp"),
+            shell_ipa=shell)
+        title_out = base / "output" / "BLES00758"
+        self.assertEqual(manifest["ipa"], "BLES00758-PS3Native.ipa")
+        self.assertGreater(manifest["ipaBytes"], 0)
+        self.assertTrue((title_out / "data/PS3_GAME").is_dir())
+        with zipfile.ZipFile(title_out / manifest["ipa"]) as z:
+            self.assertEqual(
+                z.read("Payload/PS3Native.app/guest.dylib"),
+                (title_out / "guest.dylib").read_bytes())
+        install = (title_out / "INSTALL.txt").read_text()
+        self.assertIn("Sign BLES00758-PS3Native.ipa", install)
+        self.assertIn("CONTENTS of the data folder", install)
+        # Corrupt shell on rerun: warning, guest+data kept, stale IPA gone.
+        shell.write_bytes(b"not a zip")
+        logs.clear()
+        manifest = pipeline.build_game(
+            iso, profile, base / "work", base / "output",
+            log=logs.append, ps3recomp=base / "ps3recomp",
+            shell_ipa=shell)
+        self.assertIsNone(manifest["ipa"])
+        self.assertIn("ipaError", manifest)
+        self.assertFalse((title_out / "BLES00758-PS3Native.ipa").exists())
+        self.assertTrue((title_out / "guest.dylib").is_file())
+        self.assertIn("WARNING: could not package IPA", "\n".join(logs))
