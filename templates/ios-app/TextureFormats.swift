@@ -120,9 +120,11 @@ enum TextureFormats {
         case .dxt1, .dxt3, .dxt5:
             if deviceSupportsBC(device) {
                 switch format {
-                case .dxt1: return exact(.bc1_RGBA)
-                case .dxt3: return exact(.bc2_RGBA)
-                default: return exact(.bc3_RGBA)
+                // BC cases are macOS-availability in Swift SDK; raw values
+                // 130/132/134, only reached when GPU reports BC support.
+                case .dxt1: return exact(MTLPixelFormat(rawValue: 130)!)
+                case .dxt3: return exact(MTLPixelFormat(rawValue: 132)!)
+                default: return exact(MTLPixelFormat(rawValue: 134)!)
                 }
             }
             log("[tex] \(format) BC unsupported on this GPU -> rgba8Unorm (CPU DXT decode)")
