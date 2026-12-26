@@ -22,7 +22,9 @@ def find_tool(names: list[str]) -> str | None:
         hit = shutil.which(name)
         if hit:
             return hit
-        for cand in (APP_DIR / "tools" / name, APP_DIR / "tools" / f"{name}.exe"):
+        for cand in (APP_DIR / "tools" / name, APP_DIR / "tools" / f"{name}.exe",
+                     Path(r"C:\Program Files\LLVM\bin") / f"{name}.exe",
+                     Path(r"C:\Program Files (x86)\LLVM\bin") / f"{name}.exe"):
             if cand.is_file():
                 return str(cand)
     return None
@@ -38,8 +40,8 @@ def doctor() -> dict:
         "lld": lld,
         "ready": bool(clang and lld),
         "hint": None if clang and lld else
-        "Install LLVM (clang + lld) from releases.llvm.org, or put "
-        "clang/lld in app/tools/. No Apple software needed.",
+        "Install LLVM: Windows run  winget install LLVM.LLVM  then reopen. "
+        "Linux: sudo apt install clang lld. No Apple software needed.",
     }
 
 
