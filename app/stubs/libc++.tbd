@@ -1,0 +1,8 @@
+--- !tapi-tbd
+tbd-version: 4
+targets: [ arm64-ios ]
+install-name: '/usr/lib/libc++.1.dylib'
+exports:
+  - targets: [ arm64-ios ]
+    symbols: [ __ZdlPv, __ZdaPv, __Znwm, __Znam, __cxa_throw, __cxa_allocate_exception, __cxa_free_exception, __cxa_begin_catch, __cxa_end_catch, __cxa_pure_virtual, __gxx_personality_v0 ]
+...
