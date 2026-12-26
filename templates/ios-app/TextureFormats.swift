@@ -120,9 +120,9 @@ enum TextureFormats {
         case .dxt1, .dxt3, .dxt5:
             if deviceSupportsBC(device) {
                 switch format {
-                case .dxt1: return exact(.bc1RGBA)
-                case .dxt3: return exact(.bc2RGBA)
-                default: return exact(.bc3RGBA)
+                case .dxt1: return exact(.bc1_RGBA)
+                case .dxt3: return exact(.bc2_RGBA)
+                default: return exact(.bc3_RGBA)
                 }
             }
             log("[tex] \(format) BC unsupported on this GPU -> rgba8Unorm (CPU DXT decode)")
@@ -143,7 +143,7 @@ enum TextureFormats {
             // only); passing it is another validation-abort trap.
             log("[tex] DEPTH24_D8 -> depth32Float_stencil8")
             return TextureFormatPlan(
-                metalFormat: .depth32FloatStencil8, needsCPUConversion: true,
+                metalFormat: .depth32Float_stencil8, needsCPUConversion: true,
                 note: "depth24+stencil widened"
             )
         }
