@@ -256,13 +256,45 @@ final class HostBridge: ObservableObject {
 
     private func startAudio() {
         guard let base else { return }
+        // Audio must never take the game down: every failure path
+        // below logs and leaves audioReady = 0 (guest runs silent).
+        // AVAudioEngine format mismatches raise ObjC exceptions
+        // Swift cannot catch, so validate before connecting.
+        store(Off.audioReady, 0)
+        audioRunning = false
         do {
             let session = AVAudioSession.sharedInstance()
-            try session.setCategory(.playback, mode: .default)
+            try session.setCategory(.playback, mode: .default,
+                                    options: [.mixWithOthers])
+            try? session.setPreferredSampleRate(48_000)
             try session.setActive(true)
+
+            // Guest ring is 48 kHz stereo float32 interleaved.
+            // AVAudioEngine nodes require NON-interleaved formats:
+            // connecting an interleaved format throws
+            // NSOSStatusErrorDomain -10868 (format not supported)
+            // inside setFormat, crashing PLAY. Use the standard
+            // (non-interleaved float32) format; the main mixer
+            // resamples 48 kHz to the hardware rate (44.1/48 kHz)
+            // and channel count, so no manual ring resample.
             guard let format = AVAudioFormat(
-                commonFormat: .pcmFormatFloat32, sampleRate: 48_000,
-                channels: 2, interleaved: true) else { return }
+                standardFormatWithSampleRate: 48_000, channels: 2),
+                format.commonFormat == .pcmFormatFloat32,
+                !format.isInterleaved,
+                format.channelCount == 2,
+                format.sampleRate == 48_000 else {
+                log?("host bridge audio: could not create standard "
+                     + "48 kHz stereo format (guest will run silent)")
+                return
+            }
+            let engine = AVAudioEngine()
+            let hw = engine.outputNode.outputFormat(forBus: 0)
+            guard hw.sampleRate > 0, hw.channelCount > 0 else {
+                log?("host bridge audio: no usable hardware output "
+                     + "format (\(hw.sampleRate) Hz, "
+                     + "\(hw.channelCount) ch; guest will run silent)")
+                return
+            }
 
             // Capture only values + the pull state box: the render
             // block runs on the audio thread and must not touch
@@ -274,10 +306,20 @@ final class HostBridge: ObservableObject {
             let node = AVAudioSourceNode(format: format) {
                 _, _, frameCount, ablPtr -> OSStatus in
                 let abl = UnsafeMutableAudioBufferListPointer(ablPtr)
-                guard let buf = abl.first, let data = buf.mData else {
+                // Non-interleaved standard format: one buffer per
+                // channel. Bail to silence if layout surprises.
+                guard abl.count >= 2,
+                      let leftData = abl[0].mData,
+                      let rightData = abl[1].mData else {
+                    for buf in abl {
+                        if let data = buf.mData {
+                            memset(data, 0, Int(buf.mDataByteSize))
+                        }
+                    }
                     return noErr
                 }
-                let out = data.assumingMemoryBound(to: Float.self)
+                let outL = leftData.assumingMemoryBound(to: Float.self)
+                let outR = rightData.assumingMemoryBound(to: Float.self)
                 let frames = Int(frameCount)
                 func field(_ off: Int) -> UInt32 {
                     base.load(fromByteOffset: off, as: UInt32.self)
@@ -301,11 +343,11 @@ final class HostBridge: ObservableObject {
                 for i in 0..<frames {
                     if UInt32(i) < available {
                         let at = Int((read &+ UInt32(i)) & (capacity - 1))
-                        out[i * 2] = ring[at * 2]
-                        out[i * 2 + 1] = ring[at * 2 + 1]
+                        outL[i] = ring[at * 2]
+                        outR[i] = ring[at * 2 + 1]
                     } else {
-                        out[i * 2] = 0
-                        out[i * 2 + 1] = 0
+                        outL[i] = 0
+                        outR[i] = 0
                     }
                 }
                 if available > 0 {
@@ -322,17 +364,21 @@ final class HostBridge: ObservableObject {
                 }
                 return noErr
             }
-            let engine = AVAudioEngine()
             engine.attach(node)
             engine.connect(node, to: engine.mainMixerNode, format: format)
+            engine.prepare()
             try engine.start()
             self.engine = engine
             sourceNode = node
             audioRunning = true
             store(Off.audioReady, 1)
+            log?("host bridge audio: 48 kHz stereo -> hardware "
+                 + "\(Int(hw.sampleRate)) Hz \(hw.channelCount) ch")
         } catch {
             // Honest fallback: audio_ready stays 0, guest
             // SDL_OpenAudioDevice fails, cellAudio paces silently.
+            stopAudio()
+            store(Off.audioReady, 0)
             audioRunning = false
             log?("host bridge audio failed: \(error.localizedDescription) "
                  + "(guest will run silent)")
