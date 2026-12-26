@@ -361,16 +361,38 @@ def scene_colour(x, y):
                 glass = _blend(glass, (10, 8, 14), 0.10)
                 if rect[1] == 516:  # log panel: near-uniform glass
                     glass = _blend(glass, (51, 41, 29), 0.62)
-                if d > -1.2:  # 1px warm border, AA by distance
+                # specular falloff inside top edge (light from above)
+                top = y - rect[1]
+                if top < 16:
+                    glass = _blend(glass, (255, 248, 230),
+                                   (1.0 - top / 16.0) ** 2 * 0.12)
+                # soft inner shadow opposite the light (bottom)
+                bot = rect[3] - y
+                if bot < 20:
+                    glass = _blend(glass, (0, 0, 0),
+                                   (1.0 - bot / 20.0) ** 2 * 0.18)
+                if d > -1.2:  # bezel rim: bright top, dim counter-rim
                     a = max(0.0, min(1.0, (d + 1.2) / 2.2))
-                    edge = _blend(base, (255, 240, 210), 0.34)
+                    topness = max(-1.0, min(1.0,
+                        ((rect[1] + rect[3]) / 2.0 - y)
+                        / max((rect[3] - rect[1]) / 2.0, 1)))
+                    edge = _blend(base, (255, 244, 218),
+                                  0.34 + 0.30 * topness)
                     glass = _blend(glass, edge, a)
-                return glass
-    return base
+                n = _NOISE_TILE[int(y) & 255][int(x) & 255]
+                return tuple(max(0, min(255, c + n)) for c in glass)
+    n = _NOISE_TILE[int(y) & 255][int(x) & 255]
+    return tuple(max(0, min(255, c + n)) for c in base)
 
 
 _GLOW_LUT = [((1.0 - i / 1024.0) ** 1.4) if i < 1024 else 0.0
              for i in range(1025)]
+# Liquid-glass grain (skill: liquid_glass_design): deterministic
+# +/-3 noise kills gradient banding without visible texture.
+import random as _random
+_rng = _random.Random(42)
+_NOISE_TILE = [[_rng.randint(-2, 2) for _ in range(256)]
+               for _ in range(256)]
 
 
 def scene_rows(w=1280, h=800):
@@ -413,7 +435,7 @@ def scene_rows(w=1280, h=800):
                 if rect[0] - 2 <= x <= rect[2] + 2:
                     # interior fast path, SDF only near border/corners
                     if rect[0] + 2 < x < rect[2] - 2 and \
-                            rect[1] + 2 < y < rect[3] - 2 and \
+                            rect[1] + 18 < y < rect[3] - 22 and \
                             (rect[0] + PANEL_R < x < rect[2] - PANEL_R
                              or rect[1] + PANEL_R < y
                              < rect[3] - PANEL_R):
@@ -431,17 +453,35 @@ def scene_rows(w=1280, h=800):
                             r_ += (51 - r_) * 0.62
                             g_ += (41 - g_) * 0.62
                             b_ += (29 - b_) * 0.62
-                        if d > -1.2:
+                        top = y - rect[1]
+                        if top < 16:  # specular band, top inside
+                            k = (1.0 - top / 16.0) ** 2 * 0.12
+                            r_ += (255 - r_) * k; g_ += (248 - g_) * k
+                            b_ += (230 - b_) * k
+                        bot = rect[3] - y
+                        if bot < 20:  # inner shadow, bottom inside
+                            k = (1.0 - bot / 20.0) ** 2 * 0.18
+                            r_ -= r_ * k; g_ -= g_ * k; b_ -= b_ * k
+                        if d > -1.2:  # bezel rim light
                             a = (d + 1.2) / 2.2
                             if a > 1.0:
                                 a = 1.0
-                            er = r_ + (255 - r_) * 0.34
-                            eg = g_ + (240 - g_) * 0.34
-                            eb = b_ + (210 - b_) * 0.34
+                            tn = ((rect[1] + rect[3]) * 0.5 - y) / \
+                                ((rect[3] - rect[1]) * 0.5)
+                            if tn > 1.0:
+                                tn = 1.0
+                            elif tn < -1.0:
+                                tn = -1.0
+                            ek = 0.34 + 0.30 * tn
+                            er = r_ + (255 - r_) * ek
+                            eg = g_ + (244 - g_) * ek
+                            eb = b_ + (218 - b_) * ek
                             r_ += (er - r_) * a; g_ += (eg - g_) * a
                             b_ += (eb - b_) * a
                     break
-            row.append("#%02x%02x%02x" % (int(r_), int(g_), int(b_)))
+            n = _NOISE_TILE[py & 255][px & 255]
+            row.append("#%02x%02x%02x" % (int(r_) + n, int(g_) + n,
+                                          int(b_) + n))
         rows.append(row)
     return rows
 
@@ -457,7 +497,7 @@ def scene_ppm(w=1280, h=800):
     return b"P6\n%d %d\n255\n" % (w, h) + bytes(body)
 
 
-def pill_rows(w, h, fill, edge, bg_fn):
+def pill_rows(w, h, fill, edge, bg_fn, sheen=None):
     """AA capsule bitmap rows; bg_fn(px, py) -> (r,g,b) behind it.
 
     fill may be None for ghost pills (scene shows through, light edge).
@@ -479,6 +519,16 @@ def pill_rows(w, h, fill, edge, bg_fn):
                     bg = bg_fn(px, py)
                     inside = fill_c if fill_c else \
                         _blend(bg, (255, 242, 216), 0.06)
+                    # glass finish: top specular falloff + pointer
+                    # sheen diagonal (liquid_glass_design skill)
+                    spec = max(0.0, 1.0 - y / (h * 0.55)) ** 2
+                    inside = _blend(inside, (255, 250, 235),
+                                    spec * (0.20 if fill_c else 0.12))
+                    if sheen is not None:
+                        sd = abs(x / w - sheen - (y / h - 0.5) * 0.35)
+                        if sd < 0.20:
+                            inside = _blend(inside, (255, 252, 240),
+                                            (1.0 - sd / 0.20) * 0.22)
                     if d < -1.0:
                         c = inside
                     elif d < 0.6:
@@ -586,7 +636,7 @@ def gui() -> int:
         canvas.tag_bind(tag, "<Leave>", lambda _e:
                         canvas.configure(cursor=""))
 
-    def pill_image(key, dx, dy, w, h, fill, edge):
+    def pill_image(key, dx, dy, w, h, fill, edge, sheen=None):
         """Capsule bitmap blended over the scene at design dx,dy."""
         s = state["scale"]
         pw, ph = max(8, round(w * s)), max(8, round(h * s))
@@ -595,7 +645,7 @@ def gui() -> int:
             def bg_fn(px, py):
                 return scene_colour(dx + px / s, dy + py / s)
             img = tk.PhotoImage(width=pw, height=ph)
-            img.put(pill_rows(pw, ph, fill, edge, bg_fn))
+            img.put(pill_rows(pw, ph, fill, edge, bg_fn, sheen))
             images[(key, pw, ph)] = img
         return img
 
@@ -630,6 +680,18 @@ def gui() -> int:
             canvas.tag_bind(tag, "<Enter>", lambda e: hover(e, True))
             canvas.tag_bind(tag, "<Leave>", lambda e: hover(e, False))
             canvas.tag_bind(tag, "<Button-1>", lambda _e: command())
+            if primary:
+                def sheen_motion(e):
+                    s_ = state["scale"]
+                    frac = ((e.x - state["ox"]) / s_ - dx) / w
+                    q = max(0, min(7, int(frac * 8)))
+                    img = pill_image(f"{tag}-sheen{q}", dx, dy, w, h,
+                                     ACCENT_HOVER, ACCENT_HOVER,
+                                     sheen=(q + 0.5) / 8)
+                    for item in canvas.find_withtag(tag):
+                        if canvas.type(item) == "image":
+                            canvas.itemconfigure(item, image=img)
+                canvas.tag_bind(tag, "<Motion>", sheen_motion)
 
     def draw_tracker():
         canvas.delete("tracker")

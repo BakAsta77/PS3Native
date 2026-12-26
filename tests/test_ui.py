@@ -158,3 +158,26 @@ class SceneTests(unittest.TestCase):
         self.assertEqual((len(rows), len(rows[0])), (38, 80))
         flat = {c for row in rows for c in row}
         self.assertGreater(len(flat), 4)  # AA edge blends
+
+
+class LiquidGlassTests(unittest.TestCase):
+    def test_specular_band_brighter_than_panel_face(self):
+        # just inside hero top edge vs panel middle (same x)
+        top = app.scene_colour(400, 92)
+        face = app.scene_colour(400, 300)
+        self.assertGreater(sum(top), sum(face))
+
+    def test_inner_shadow_darkens_bottom(self):
+        bottom = app.scene_colour(400, 496)
+        face = app.scene_colour(400, 300)
+        self.assertLess(sum(bottom), sum(face))
+
+    def test_pill_sheen_and_specular(self):
+        bg = lambda x, y: (20, 18, 22)
+        plain = app.pill_rows(120, 40, "#e8b34b", "#e8b34b", bg)
+        sheen = app.pill_rows(120, 40, "#e8b34b", "#e8b34b", bg,
+                              sheen=0.5)
+        self.assertNotEqual(plain, sheen)
+        # top specular: upper interior lighter than lower interior
+        self.assertGreater(sum(app._rgb(plain[4][60])),
+                           sum(app._rgb(plain[36][60])))
