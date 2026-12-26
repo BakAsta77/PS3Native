@@ -1,0 +1,177 @@
+/* Host harness for app/guest_present.c (stage 3 present backend).
+ *
+ * Links the real backend plus upstream rsx_vertex_fetch.c and
+ * rsx_texture_layout.c against a fake guest memory, then drives the
+ * rsx_backend vtable the way rsx_commands.c does: clear, textured
+ * quad (DXT1, CPU-decoded), indexed triangle, publish, and checks
+ * the BGRA front buffer the shell would blit.  Built and run by
+ * tests/test_guest_present.py; not part of the guest dylib.
+ */
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "guest_present.h"
+#include "rsx_commands.h"
+#include "rsx_vertex_fetch.h"
+
+/* --- stubs for the runtime symbols guest_present.c references --- */
+u8 *vm_base;
+static rsx_backend *s_backend;
+void rsx_set_backend(rsx_backend *backend) { s_backend = backend; }
+u32 cellGcmResolveOffset(u32 offset) { return offset; }
+u32 cellGcmResolveLocated(int location, u32 offset)
+{
+    (void)location;
+    return offset;
+}
+
+static int failures;
+#define CHECK(cond, ...) do {                                   \
+        if (!(cond)) {                                          \
+            printf("FAIL %s:%d: ", __FILE__, __LINE__);         \
+            printf(__VA_ARGS__);                                \
+            printf("\n");                                       \
+            failures++;                                         \
+        }                                                       \
+    } while (0)
+
+static void put_bef(u32 off, float v)
+{
+    u32 w;
+    memcpy(&w, &v, 4);
+    vm_base[off]     = (u8)(w >> 24);
+    vm_base[off + 1] = (u8)(w >> 16);
+    vm_base[off + 2] = (u8)(w >> 8);
+    vm_base[off + 3] = (u8)w;
+}
+
+static void put_vec4(u32 off, float x, float y, float z, float w)
+{
+    put_bef(off, x); put_bef(off + 4, y);
+    put_bef(off + 8, z); put_bef(off + 12, w);
+}
+
+static u32 pixel_at(u32 x, u32 y)
+{
+    const u32 *fb = (const u32 *)ps3native_guest_frame_pixels();
+    return fb[y * ps3native_guest_frame_width() + x];
+}
+
+int main(void)
+{
+    vm_base = (u8 *)calloc(1, 1u << 20);
+    if (!vm_base) return 2;
+
+    CHECK(ps3native_present_init(64, 64) == 0, "present_init failed");
+    CHECK(s_backend != NULL, "backend not registered");
+    CHECK(ps3native_guest_frame_width() == 64 &&
+          ps3native_guest_frame_height() == 64, "frame size wrong");
+    CHECK(ps3native_guest_frame_counter() == 0, "counter not 0 at boot");
+
+    rsx_state st;
+    memset(&st, 0, sizeof st);
+    for (int i = 0; i < RSX_MAX_VERTEX_ATTRIBS; i++)
+        st.vertex_data4f[i][3] = 1.0f;
+    st.color_mask = 0x01010101u;
+    s_backend->set_render_target(s_backend->userdata, &st);
+
+    /* Clear to blue, publish: shell-visible BGRA centre = blue. */
+    s_backend->clear(s_backend->userdata, 0xF1, 0xFF0000FFu, 1.0f, 0);
+    ps3native_present_frame();
+    CHECK(ps3native_guest_frame_counter() == 1, "counter after clear");
+    CHECK(pixel_at(32, 32) == 0xFF0000FFu,
+          "centre after blue clear = %08X", pixel_at(32, 32));
+    /* Publish with nothing drawn is a no-op (flip + host present). */
+    ps3native_present_frame();
+    CHECK(ps3native_guest_frame_counter() == 1, "empty publish bumped");
+
+    /* Guest memory layout (offsets into vm_base):
+     *   0x1000 positions (4 x float4 BE), 0x1100 colours,
+     *   0x1200 texcoords, 0x2000 DXT1 texture, 0x8000 indices. */
+    /* Left-half quad as a triangle strip: BL, BR, TL, TR in NDC. */
+    put_vec4(0x1000, -1, -1, 0, 1);
+    put_vec4(0x1010,  0, -1, 0, 1);
+    put_vec4(0x1020, -1,  1, 0, 1);
+    put_vec4(0x1030,  0,  1, 0, 1);
+    for (int i = 0; i < 4; i++) put_vec4(0x1100 + i * 16, 1, 1, 1, 1);
+    put_vec4(0x1200, 0, 1, 0, 1);
+    put_vec4(0x1210, 1, 1, 0, 1);
+    put_vec4(0x1220, 0, 0, 0, 1);
+    put_vec4(0x1230, 1, 0, 0, 1);
+    /* DXT1 4x4: c0 = red (0xF800 LE), c1 = blue, all indices 0. */
+    vm_base[0x2000] = 0x00; vm_base[0x2001] = 0xF8;
+    vm_base[0x2002] = 0x1F; vm_base[0x2003] = 0x00;
+
+    st.vertex_attribs[0] = (rsx_vertex_attrib){
+        .offset = 0x1000, .stride = 16, .size = 4, .type = 2, .enabled = 1 };
+    st.vertex_attribs[3] = (rsx_vertex_attrib){
+        .offset = 0x1100, .stride = 16, .size = 4, .type = 2, .enabled = 1 };
+    st.vertex_attribs[8] = (rsx_vertex_attrib){
+        .offset = 0x1200, .stride = 16, .size = 4, .type = 2, .enabled = 1 };
+    st.textures[0].offset = 0x2000;
+    st.textures[0].format = 1u | (0x86u << 8);  /* local, DXT1 */
+    st.textures[0].control0 = 0x80000000u;      /* enabled */
+    st.textures[0].image_rect = (4u << 16) | 4u;
+
+    s_backend->draw_arrays(s_backend->userdata,
+                           RSX_PRIMITIVE_TRIANGLE_STRIP, 0, 4);
+    ps3native_present_frame();
+    CHECK(ps3native_guest_frame_counter() == 2, "counter after quad");
+    u32 left = pixel_at(16, 32), right = pixel_at(48, 32);
+    CHECK(((left >> 16) & 0xFFu) > 200 && (left & 0xFFu) < 60,
+          "left half should be DXT red, got %08X", left);
+    CHECK(right == 0xFF0000FFu,
+          "right half should stay clear blue, got %08X", right);
+
+    /* Indexed green triangle over the right half: colour from the
+     * constant register, texture unit disabled. */
+    put_vec4(0x1040, 0, -1, 0, 1);
+    put_vec4(0x1050, 1, -1, 0, 1);
+    put_vec4(0x1060, 1,  1, 0, 1);
+    /* u16 BE indices 4,5,6 at 0x8000; type bits [7:4] = 1. */
+    vm_base[0x8001] = 4; vm_base[0x8003] = 5; vm_base[0x8005] = 6;
+    st.index_array_offset = 0x8000u | 0x10u;
+    st.vertex_attribs[3].enabled = 0;
+    st.vertex_attribs[8].enabled = 0;
+    st.vertex_data4f[3][0] = 0; st.vertex_data4f[3][1] = 1;
+    st.vertex_data4f[3][2] = 0; st.vertex_data4f[3][3] = 1;
+    st.textures[0].control0 = 0;
+    s_backend->draw_indexed(s_backend->userdata,
+                            RSX_PRIMITIVE_TRIANGLES, 0, 3);
+    ps3native_present_frame();
+    u32 green = pixel_at(56, 48);
+    CHECK(((green >> 8) & 0xFFu) > 200 && ((green >> 16) & 0xFFu) < 60,
+          "indexed triangle should be green, got %08X", green);
+    /* Previous frame carried forward where nothing redrew. */
+    CHECK(((pixel_at(16, 32) >> 16) & 0xFFu) > 200,
+          "left half lost across publish: %08X", pixel_at(16, 32));
+
+    /* MVP heuristic: constant rows scale 0.5 -> the same quad now
+     * covers only the centre-left; far left keeps the old image
+     * only where the scaled quad does not reach after a clear. */
+    s_backend->clear(s_backend->userdata, 0xF1, 0xFF000000u, 1.0f, 0);
+    st.vertex_constants[0][0] = 0.5f;
+    st.vertex_constants[1][1] = 0.5f;
+    st.vertex_constants[2][2] = 1.0f;
+    st.vertex_constants[3][3] = 1.0f;
+    st.vertex_attribs[3].enabled = 1;
+    st.vertex_attribs[8].enabled = 1;
+    st.textures[0].control0 = 0x80000000u;
+    s_backend->draw_arrays(s_backend->userdata,
+                           RSX_PRIMITIVE_TRIANGLE_STRIP, 0, 4);
+    ps3native_present_frame();
+    CHECK(((pixel_at(24, 32) >> 16) & 0xFFu) > 200,
+          "scaled quad centre-left should be red, got %08X",
+          pixel_at(24, 32));
+    CHECK(pixel_at(4, 32) == 0xFF000000u,
+          "scaled quad should not reach x=4, got %08X", pixel_at(4, 32));
+
+    if (failures) {
+        printf("guest_present harness: %d failure(s)\n", failures);
+        return 1;
+    }
+    printf("guest_present harness: all checks passed\n");
+    return 0;
+}

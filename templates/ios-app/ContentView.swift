@@ -8,6 +8,9 @@ private func psnativeSyntheticProofStatus() -> Int32
 struct ContentView: View {
     @StateObject private var audio = AudioProof()
     @StateObject private var guest = GuestLoader()
+    @StateObject private var settingsStore = SettingsStore()
+    @StateObject private var gameInfo = GameInfoLoader()
+    @State private var showingSettings = false
     @State private var proofStatus: Int32?
     @State private var controllerName = "No controller detected"
     @State private var pressedButton = "None"
@@ -26,6 +29,9 @@ struct ContentView: View {
                 VStack(alignment: .leading, spacing: 20) {
                     header
                     playPanel
+                    if guest.hasGameScreen {
+                        GameScreenView(guest: guest)
+                    }
                     logPanel
                     // Secondary/dev diagnostics below the fold.
                     proofPanel
@@ -38,9 +44,22 @@ struct ContentView: View {
                 .padding(.vertical, 24)
                 .frame(maxWidth: .infinity)
             }
+            // Above the launcher scroll view so touches land on
+            // the pad, not the panels underneath.
+            if guest.status == .running,
+               settingsStore.settings.controlMode == .touch {
+                TouchHUDView(bridge: guest.bridge)
+                    .ignoresSafeArea()
+            }
         }
         .preferredColorScheme(.dark)
-        .onAppear(perform: refreshController)
+        .onAppear {
+            refreshController()
+            gameInfo.refresh()
+        }
+        .sheet(isPresented: $showingSettings) {
+            SettingsView(store: settingsStore)
+        }
     }
 
     private var header: some View {
@@ -109,9 +128,14 @@ struct ContentView: View {
         }
     }
 
+    /// Cinematic hero: the game's own ICON0/PIC1 art + PARAM.SFO
+    /// title from the data folder (generic fallback, no game name
+    /// hardcoded), one huge PLAY, control-mode selector, Settings.
     private var playPanel: some View {
         VStack(alignment: .leading, spacing: 16) {
-            Button(action: { guest.play(); syncGuestLog() }) {
+            gameIdentity
+
+            Button(action: play) {
                 Label("PLAY", systemImage: "play.fill")
                     .font(.system(size: 34, weight: .black, design: .rounded))
                     .frame(maxWidth: .infinity, minHeight: 84)
@@ -119,20 +143,167 @@ struct ContentView: View {
             .buttonStyle(.borderedProminent)
             .tint(accent)
             .accessibilityLabel("Play game")
+
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 12) { controlRow }
+                VStack(spacing: 12) { controlRow }
+            }
+
+            if settingsStore.settings.controlMode == .controller,
+               controllerName == "No controller detected" {
+                Label("No controller detected — pair one, or switch back to Touch.",
+                      systemImage: "exclamationmark.triangle.fill")
+                    .font(.footnote.weight(.semibold))
+                    .foregroundStyle(amber)
+            }
+
             Text(guest.statusText)
                 .font(.headline)
                 .foregroundStyle(.white.opacity(0.85))
-            Text("Game files: Files \u{2192} On My iPhone \u{2192} PS3Native \u{2192} game/PS3_GAME (data/ or PS3_GAME at root also work).")
-                .font(.footnote)
-                .foregroundStyle(.white.opacity(0.68))
+            if !gameInfo.info.hasGameData {
+                Text("Game files: Files \u{2192} On My iPhone \u{2192} PS3Native \u{2192} game/PS3_GAME (data/ or PS3_GAME at root also work).")
+                    .font(.footnote)
+                    .foregroundStyle(.white.opacity(0.68))
+            }
         }
         .padding(20)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(panel, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
-        .overlay {
-            RoundedRectangle(cornerRadius: 20, style: .continuous)
-                .stroke(.white.opacity(0.09), lineWidth: 1)
+        .background { heroBackdrop }
+        .glassPanel(cornerRadius: 28)
+        .clipShape(RoundedRectangle(cornerRadius: 28, style: .continuous))
+    }
+
+    private var heroBackdrop: some View {
+        ZStack {
+            panel
+            if let hero = gameInfo.info.heroImage {
+                Image(uiImage: hero)
+                    .resizable()
+                    .aspectRatio(contentMode: .fill)
+                // Scrim keeps PLAY/labels legible over bright art.
+                LinearGradient(
+                    colors: [.black.opacity(0.45), .black.opacity(0.78)],
+                    startPoint: .top, endPoint: .bottom)
+            } else {
+                RadialGradient(
+                    colors: [accent.opacity(0.32), .clear],
+                    center: .topTrailing, startRadius: 20, endRadius: 460)
+            }
         }
+    }
+
+    private var gameIdentity: some View {
+        ViewThatFits(in: .horizontal) {
+            HStack(alignment: .center, spacing: 16) {
+                gameIcon
+                gameTitleBlock
+                Spacer(minLength: 0)
+                rescanButton
+            }
+            VStack(alignment: .leading, spacing: 12) {
+                HStack(spacing: 16) {
+                    gameIcon
+                    Spacer(minLength: 0)
+                    rescanButton
+                }
+                gameTitleBlock
+            }
+        }
+    }
+
+    private var gameTitleBlock: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text(gameInfo.info.displayTitle)
+                .font(.system(size: 30, weight: .black, design: .rounded))
+                .italic()
+                .foregroundStyle(.white)
+                .lineLimit(2)
+                .minimumScaleFactor(0.7)
+            HStack(spacing: 8) {
+                if let titleID = gameInfo.info.titleID {
+                    statusPill(titleID, systemImage: "number")
+                }
+                if let source = gameInfo.info.sourceDescription {
+                    statusPill(source, systemImage: "folder.fill")
+                }
+            }
+        }
+    }
+
+    private var rescanButton: some View {
+        Button {
+            gameInfo.refresh()
+            appendLog(gameInfo.info.hasGameData
+                ? "Game data: \(gameInfo.info.displayTitle)"
+                : "Game data: none found in game/, data/ or PS3_GAME")
+        } label: {
+            Image(systemName: "arrow.clockwise")
+                .font(.headline.weight(.bold))
+                .frame(width: 44, height: 44)
+        }
+        .buttonStyle(.bordered)
+        .tint(.white)
+        .accessibilityLabel("Rescan game data folder")
+    }
+
+    @ViewBuilder
+    private var gameIcon: some View {
+        if let icon = gameInfo.info.icon {
+            Image(uiImage: icon)
+                .resizable()
+                .aspectRatio(contentMode: .fill)
+                .frame(width: 128, height: 72)
+                .clipShape(RoundedRectangle(cornerRadius: 12,
+                                            style: .continuous))
+                .overlay {
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .stroke(LauncherTheme.rimGradient, lineWidth: 1)
+                }
+                .accessibilityLabel("Game icon")
+        } else {
+            ZStack {
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .fill(Color.white.opacity(0.08))
+                Image(systemName: "gamecontroller.fill")
+                    .font(.largeTitle)
+                    .foregroundStyle(.white.opacity(0.55))
+            }
+            .frame(width: 128, height: 72)
+            .overlay {
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .stroke(LauncherTheme.rimGradient, lineWidth: 1)
+            }
+            .accessibilityLabel("No game icon found")
+        }
+    }
+
+    @ViewBuilder
+    private var controlRow: some View {
+            GlassSegmented(
+                options: ControlMode.allCases,
+                selection: $settingsStore.settings.controlMode) { $0.label }
+            Button {
+                showingSettings = true
+            } label: {
+                Label("Settings", systemImage: "gearshape.fill")
+                    .font(.headline.weight(.bold))
+                    .padding(.horizontal, 16)
+                    .frame(minHeight: 52)
+            }
+            .buttonStyle(.bordered)
+            .tint(.white)
+            .accessibilityLabel("Open settings")
+    }
+
+    private func play() {
+        // Config file must be current before the guest entry reads it.
+        settingsStore.persist()
+        appendLog("Settings: \(settingsStore.settings.summary)")
+        if let error = settingsStore.configWriteError {
+            appendLog("Settings file write failed: \(error)")
+        }
+        guest.play()
+        syncGuestLog()
     }
 
     private func syncGuestLog() {
@@ -197,9 +368,24 @@ struct ContentView: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .textSelection(.enabled)
 
-            ShareLink(item: logLines.joined(separator: "\n")) {
-                Label("Export log", systemImage: "square.and.arrow.up")
-                    .frame(minHeight: 44)
+            HStack(spacing: 12) {
+                ShareLink(item: logLines.joined(separator: "\n")) {
+                    Label("Share Log", systemImage: "square.and.arrow.up")
+                        .font(.headline.weight(.bold))
+                        .frame(maxWidth: .infinity, minHeight: 44)
+                }
+                .buttonStyle(.bordered)
+                .tint(.white)
+
+                Button(role: .destructive) {
+                    logLines = ["Log cleared"]
+                } label: {
+                    Label("Clear Log", systemImage: "trash")
+                        .font(.headline.weight(.bold))
+                        .frame(maxWidth: .infinity, minHeight: 44)
+                }
+                .buttonStyle(.bordered)
+                .tint(.red)
             }
         }
     }

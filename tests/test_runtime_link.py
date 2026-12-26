@@ -114,8 +114,13 @@ class RuntimeSourcesTests(unittest.TestCase):
         self.tmp.cleanup()
 
     def rel_sources(self):
+        # Upstream sources only; our present backend is appended
+        # last and lives outside the tools tree (checked separately).
+        sources = runtime_link.runtime_sources(self.root)
+        self.assertEqual(sources[-1], runtime_link.PRESENT_SOURCE)
+        self.assertTrue(sources[-1].is_file())
         return [p.relative_to(self.root).as_posix()
-                for p in runtime_link.runtime_sources(self.root)]
+                for p in sources[:-1]]
 
     def test_selection_and_sorted_order(self):
         self.assertEqual(self.rel_sources(), EXPECTED)

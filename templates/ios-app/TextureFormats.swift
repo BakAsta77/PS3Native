@@ -49,12 +49,30 @@ enum RSXTextureFormat: UInt8 {
     }
 }
 
+/// How guest bytes become the planned Metal format.
+enum TextureConversion {
+    /// Guest bytes upload as-is.
+    case none
+    /// CPU-decode/expand to rgba8Unorm before upload. This is what
+    /// the stage-3 software present backend does for DXT today
+    /// (app/guest_present.c decode_bc) and the safe default.
+    case cpuDecodeToRGBA8
+    /// CPU-transcode DXT blocks to ASTC, then upload compressed.
+    /// Needs an ASTC encoder in the guest/shell and a texture cache
+    /// keyed by guest offset+checksum; planned, not yet implemented.
+    /// Wins over RGBA8 on memory/bandwidth (4x4 ASTC = 8bpp vs
+    /// 32bpp) at encode cost per unique texture.
+    case astcTranscode(blockWidth: Int, blockHeight: Int)
+}
+
 struct TextureFormatPlan {
     /// Format that is safe to put in an MTLTextureDescriptor on this device.
     let metalFormat: MTLPixelFormat
     /// True when guest bytes must be converted/decoded on CPU before upload
     /// (DXT on non-BC hardware, packed formats without a Metal twin, ...).
     let needsCPUConversion: Bool
+    /// Conversion route; .none exactly when needsCPUConversion is false.
+    let conversion: TextureConversion
     /// Human-readable note for the log; empty when the mapping is exact.
     let note: String
 }
@@ -76,6 +94,51 @@ enum TextureFormats {
         #endif
     }
 
+    /// ASTC LDR sampling: every iOS GPU since A8 (Apple2 family),
+    /// so A14 (Apple7) qualifies -- this is the compressed format
+    /// DXT data can become on hardware with no BC. macOS Intel GPUs
+    /// have BC instead and no ASTC; Apple-silicon Macs have both.
+    static func deviceSupportsASTC(_ device: MTLDevice) -> Bool {
+        #if os(macOS)
+        return device.supportsFamily(.apple1)
+        #else
+        return device.supportsFamily(.apple2)
+        #endif
+    }
+
+    /// DXT -> ASTC transcode plan for non-BC hardware, or nil when
+    /// the format is not DXT, BC is available (upload as-is), or
+    /// ASTC is not. Block size 4x4 (8bpp): at or above DXT1/3/5
+    /// quality with full alpha, 4x smaller than the RGBA8 decode.
+    /// 6x6 (3.56bpp) is the memory-parity alternative if texture
+    /// memory ever dominates. The encoder itself is future work;
+    /// plan() above keeps returning the CPU-decode route that the
+    /// software present backend implements today.
+    static func astcPlan(
+        for format: RSXTextureFormat?,
+        device: MTLDevice,
+        log: (String) -> Void = { _ in }
+    ) -> TextureFormatPlan? {
+        guard let format,
+              format == .dxt1 || format == .dxt3 || format == .dxt5
+        else { return nil }
+        if deviceSupportsBC(device) {
+            log("[tex] \(format) BC supported; no ASTC transcode needed")
+            return nil
+        }
+        guard deviceSupportsASTC(device) else {
+            log("[tex] \(format) no BC and no ASTC; CPU decode only")
+            return nil
+        }
+        log("[tex] \(format) -> ASTC 4x4 transcode plan "
+            + "(encoder pending; CPU decode until then)")
+        return TextureFormatPlan(
+            metalFormat: .astc_4x4, needsCPUConversion: true,
+            conversion: .astcTranscode(blockWidth: 4, blockHeight: 4),
+            note: "DXT transcoded to ASTC 4x4; BC unsupported here"
+        )
+    }
+
     /// Map an RSX format to a device-safe plan. Never returns an invalid
     /// or unsupported MTLPixelFormat; logs every fallback/conversion.
     static func plan(
@@ -87,6 +150,7 @@ enum TextureFormats {
             log("[tex] unknown RSX format -> fallback rgba8Unorm (CPU convert)")
             return TextureFormatPlan(
                 metalFormat: fallback, needsCPUConversion: true,
+                conversion: .cpuDecodeToRGBA8,
                 note: "unknown RSX format"
             )
         }
@@ -115,6 +179,7 @@ enum TextureFormats {
             log("[tex] R6G5B5 has no Metal twin -> rgba8Unorm (CPU convert)")
             return TextureFormatPlan(
                 metalFormat: fallback, needsCPUConversion: true,
+                conversion: .cpuDecodeToRGBA8,
                 note: "R6G5B5 expanded on CPU"
             )
         case .dxt1, .dxt3, .dxt5:
@@ -130,6 +195,7 @@ enum TextureFormats {
             log("[tex] \(format) BC unsupported on this GPU -> rgba8Unorm (CPU DXT decode)")
             return TextureFormatPlan(
                 metalFormat: fallback, needsCPUConversion: true,
+                conversion: .cpuDecodeToRGBA8,
                 note: "DXT CPU-decoded; BC unsupported on this device"
             )
         case .depth16:
@@ -138,6 +204,7 @@ enum TextureFormats {
             log("[tex] DEPTH16 -> depth32Float")
             return TextureFormatPlan(
                 metalFormat: .depth32Float, needsCPUConversion: true,
+                conversion: .cpuDecodeToRGBA8,
                 note: "depth widened to 32-bit float"
             )
         case .depth24D8, .depth24D8Float:
@@ -146,6 +213,7 @@ enum TextureFormats {
             log("[tex] DEPTH24_D8 -> depth32Float_stencil8")
             return TextureFormatPlan(
                 metalFormat: .depth32Float_stencil8, needsCPUConversion: true,
+                conversion: .cpuDecodeToRGBA8,
                 note: "depth24+stencil widened"
             )
         }
@@ -202,6 +270,7 @@ enum TextureFormats {
     }
 
     private static func exact(_ format: MTLPixelFormat) -> TextureFormatPlan {
-        TextureFormatPlan(metalFormat: format, needsCPUConversion: false, note: "")
+        TextureFormatPlan(metalFormat: format, needsCPUConversion: false,
+                          conversion: .none, note: "")
     }
 }

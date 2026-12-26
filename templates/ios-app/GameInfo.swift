@@ -1,0 +1,176 @@
+import Combine
+import Foundation
+import UIKit
+
+/// Per-game identity for the launcher, read from the user's own data
+/// folder — never hardcoded in the engine UI. Looks for the standard
+/// PS3 disc layout (`PS3_GAME/PARAM.SFO` + `ICON0.PNG`, optional
+/// `PIC1.PNG` hero art) in, in order:
+///   Documents/game/PS3_GAME, Documents/data/PS3_GAME,
+///   Documents/PS3_GAME, Documents/game, Documents/data, Documents
+/// Title comes from PARAM.SFO `TITLE` (localized `TITLE_xx` fallback),
+/// title ID from `TITLE_ID`. Anything missing degrades to a generic
+/// placeholder; a malformed PARAM.SFO yields nil fields, never a crash.
+struct GameInfo: Equatable {
+    var title: String?
+    var titleID: String?
+    var icon: UIImage?
+    var heroImage: UIImage?
+    /// Human-readable folder the data was found in, for the UI/log.
+    var sourceDescription: String?
+
+    static let empty = GameInfo(
+        title: nil, titleID: nil, icon: nil, heroImage: nil,
+        sourceDescription: nil)
+
+    var displayTitle: String { title ?? "PS3 Game" }
+    var hasGameData: Bool { title != nil || icon != nil }
+
+    static func == (lhs: GameInfo, rhs: GameInfo) -> Bool {
+        lhs.title == rhs.title && lhs.titleID == rhs.titleID
+            && lhs.sourceDescription == rhs.sourceDescription
+            && (lhs.icon == nil) == (rhs.icon == nil)
+            && (lhs.heroImage == nil) == (rhs.heroImage == nil)
+    }
+}
+
+final class GameInfoLoader: ObservableObject {
+    @Published private(set) var info: GameInfo = .empty
+
+    init() { refresh() }
+
+    /// Re-scan the data folders (e.g. after the user copies files in
+    /// via Files while the launcher is open).
+    func refresh() {
+        info = Self.load()
+    }
+
+    static func candidateDirectories() -> [URL] {
+        guard let docs = FileManager.default.urls(
+            for: .documentDirectory, in: .userDomainMask).first else {
+            return []
+        }
+        return [
+            docs.appendingPathComponent("game/PS3_GAME"),
+            docs.appendingPathComponent("data/PS3_GAME"),
+            docs.appendingPathComponent("PS3_GAME"),
+            docs.appendingPathComponent("game"),
+            docs.appendingPathComponent("data"),
+            docs,
+        ]
+    }
+
+    static func load() -> GameInfo {
+        let fm = FileManager.default
+        for dir in candidateDirectories() {
+            let sfo = firstExisting(
+                in: dir, names: ["PARAM.SFO", "param.sfo"], fm: fm)
+            let icon = firstExisting(
+                in: dir, names: ["ICON0.PNG", "icon0.png"], fm: fm)
+            guard sfo != nil || icon != nil else { continue }
+
+            var fields: [String: String] = [:]
+            if let sfo, let data = try? Data(contentsOf: sfo) {
+                fields = ParamSFO.parse(data)
+            }
+            let hero = firstExisting(
+                in: dir, names: ["PIC1.PNG", "pic1.png", "PIC1.JPG"], fm: fm)
+            return GameInfo(
+                title: ParamSFO.title(from: fields),
+                titleID: fields["TITLE_ID"],
+                icon: icon.flatMap { UIImage(contentsOfFile: $0.path) },
+                heroImage: hero.flatMap { UIImage(contentsOfFile: $0.path) },
+                sourceDescription: dir.lastPathComponent)
+        }
+        return .empty
+    }
+
+    private static func firstExisting(
+        in dir: URL, names: [String], fm: FileManager
+    ) -> URL? {
+        for name in names {
+            let url = dir.appendingPathComponent(name)
+            if fm.fileExists(atPath: url.path) { return url }
+        }
+        return nil
+    }
+}
+
+/// Minimal, bounds-checked PARAM.SFO (PSF) reader. Only string entries
+/// are surfaced; integers/binary are skipped. Format: 20-byte header
+/// (magic "\0PSF", version, key-table offset, data-table offset,
+/// entry count — all little-endian u32 after the magic), then 16-byte
+/// index entries (key offset u16, format u16, length u32, max length
+/// u32, data offset u32). String formats are 0x0200/0x0204 (UTF-8).
+enum ParamSFO {
+    static func parse(_ data: Data) -> [String: String] {
+        let bytes = [UInt8](data)
+        func u16(_ offset: Int) -> Int? {
+            guard offset >= 0, offset + 2 <= bytes.count else { return nil }
+            return Int(bytes[offset]) | (Int(bytes[offset + 1]) << 8)
+        }
+        func u32(_ offset: Int) -> Int? {
+            guard offset >= 0, offset + 4 <= bytes.count else { return nil }
+            return Int(bytes[offset])
+                | (Int(bytes[offset + 1]) << 8)
+                | (Int(bytes[offset + 2]) << 16)
+                | (Int(bytes[offset + 3]) << 24)
+        }
+        guard bytes.count >= 20,
+              bytes[0] == 0x00, bytes[1] == 0x50,  // \0 P
+              bytes[2] == 0x53, bytes[3] == 0x46,  // S F
+              let keyTable = u32(8),
+              let dataTable = u32(12),
+              let count = u32(16),
+              count >= 0, count <= 512 else {
+            return [:]
+        }
+
+        var fields: [String: String] = [:]
+        for i in 0..<count {
+            let entry = 20 + i * 16
+            guard let keyOffset = u16(entry),
+                  let format = u16(entry + 2),
+                  let length = u32(entry + 4),
+                  let dataOffset = u32(entry + 12) else { continue }
+            // 0x0204 = UTF-8 string, 0x0200 = UTF-8 (special).
+            guard format == 0x0204 || format == 0x0200 else { continue }
+
+            // Key: NUL-terminated ASCII in the key table.
+            var keyBytes: [UInt8] = []
+            var k = keyTable + keyOffset
+            while k < bytes.count, bytes[k] != 0, keyBytes.count < 64 {
+                keyBytes.append(bytes[k])
+                k += 1
+            }
+            guard !keyBytes.isEmpty,
+                  let key = String(bytes: keyBytes, encoding: .ascii)
+            else { continue }
+
+            // Value: `length` bytes in the data table, usually
+            // NUL-terminated; trim at the first NUL either way.
+            let start = dataTable + dataOffset
+            guard start >= 0, length >= 0, start + length <= bytes.count
+            else { continue }
+            var valueBytes = Array(bytes[start..<(start + length)])
+            if let nul = valueBytes.firstIndex(of: 0) {
+                valueBytes = Array(valueBytes[..<nul])
+            }
+            if let value = String(bytes: valueBytes, encoding: .utf8),
+               !value.isEmpty {
+                fields[key] = value
+            }
+        }
+        return fields
+    }
+
+    /// `TITLE`, else the first localized `TITLE_xx` present.
+    static func title(from fields: [String: String]) -> String? {
+        if let title = fields["TITLE"] { return title }
+        for key in fields.keys.sorted() where key.hasPrefix("TITLE_")
+            && key != "TITLE_ID" {
+            return fields[key]
+        }
+        return nil
+    }
+}

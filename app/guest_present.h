@@ -1,0 +1,73 @@
+/* PS3Native guest present ABI (stage 3): guest framebuffer -> shell.
+ *
+ * The guest dylib renders into a host-memory BGRA8 framebuffer it owns
+ * (app/guest_present.c, a software rsx_backend) and the iOS shell
+ * blits the front buffer into its Metal view.  This header is the
+ * contract between the three parties that touch it:
+ *
+ *   - the generated entry shim / frame clock (app/pipeline.py):
+ *     ps3native_present_init() once before the frame clock starts
+ *     draining the FIFO, ps3native_present_frame() at each guest flip
+ *     boundary (where rsx_null_backend_present() would be called);
+ *   - the shell (templates/ios-app/GuestLoader.swift +
+ *     GameScreenView.swift): dlsym the ps3native_guest_frame_* symbols
+ *     and upload ps3native_guest_frame_pixels() whenever
+ *     ps3native_guest_frame_counter() changes;
+ *   - a future Metal backend: same frame ABI, GPU-filled buffer.
+ *
+ * Why not upstream rsx_metal_backend.m in the guest (audit 2026-12-26)?
+ * It is not usable on iOS as-is: init forces headless offscreen on
+ * TARGET_OS_IPHONE (no external CAMetalLayer API), s_window is an
+ * unguarded NSWindow*, texfmt_to_metal/eng_pixel_format hand BC1/2/3
+ * to Metal unconditionally (validation abort on A14, the known
+ * upstream shell crash), the draw-engine path drops every draw when
+ * the glslang/spirv-cross translator is absent
+ * (eng_pipeline_create returns 0 without guest shaders), and this
+ * build has no Apple SDK, so compiling the .m would need hand-written
+ * Metal/Foundation/QuartzCore stub headers with exact enum values.
+ * The software backend below needs none of that, compiles and is
+ * testable on the builder, and shows clear colour + fixed-function
+ * textured geometry -- the game-screen candidate for the next device
+ * test.  See docs/STAGE3_PRESENT.md.
+ */
+#ifndef PS3NATIVE_GUEST_PRESENT_H
+#define PS3NATIVE_GUEST_PRESENT_H
+
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/* Register the present backend with the RSX command processor and
+ * allocate the framebuffers (width/height 0 = 1280x720).  Replaces
+ * any previously registered vtable backend (e.g. rsx_null_backend),
+ * so call it after -- or instead of -- rsx_null_backend_init().
+ * Idempotent: a second call keeps the existing buffers.  Returns 0
+ * on success, -1 on allocation failure (no backend registered). */
+int ps3native_present_init(uint32_t width, uint32_t height);
+
+/* Publish the frame drawn since the last publish: rotate the triple
+ * buffer and bump the frame counter the shell watches.  No-op when
+ * nothing was cleared/drawn since the last publish, so calling it
+ * both from the flip path and the host present path is safe. */
+void ps3native_present_frame(void);
+
+/* --- shell frame ABI (dlsym'd by GuestLoader) ---------------------- */
+
+/* Front buffer: width*height BGRA8 pixels, row stride width*4,
+ * top row first.  NULL before ps3native_present_init().  The pointer
+ * stays valid for the life of the process (buffers are never freed
+ * or resized); contents change only at ps3native_present_frame(),
+ * and the triple buffer means the shell's copy races at most with a
+ * frame two publishes later. */
+const void *ps3native_guest_frame_pixels(void);
+uint32_t ps3native_guest_frame_width(void);
+uint32_t ps3native_guest_frame_height(void);
+/* Monotonic published-frame count; 0 = nothing published yet. */
+uint64_t ps3native_guest_frame_counter(void);
+
+#ifdef __cplusplus
+}
+#endif
+#endif /* PS3NATIVE_GUEST_PRESENT_H */

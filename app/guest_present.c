@@ -1,0 +1,892 @@
+/* PS3Native guest present backend (stage 3): software RSX -> framebuffer.
+ *
+ * Implements the rsx_backend vtable (rsx_commands.h) on the CPU and
+ * publishes BGRA8 frames for the iOS shell to blit (guest_present.h).
+ * This is the "shell-side present" path: the guest owns the surface,
+ * the shell only uploads and letterboxes it.  A future Metal backend
+ * fills the same surface on the GPU; nothing in the shell changes.
+ *
+ * Fixed-function model, mirroring what the Metal backend's built-in
+ * shader does when no guest program can be translated (there is no
+ * glslang/spirv-cross in this build, so guest VP/FP cannot run):
+ *   - position: attribute 0 transformed by vertex-constant rows 0..3
+ *     (the MVP slot convention real titles use; identity if zero),
+ *     then the RSX viewport scale/offset;
+ *   - colour: attribute 3, interpolated, alpha-blended per state;
+ *   - texture: lowest enabled unit sampled with texcoord0
+ *     (attribute 8), modulated by colour.  Uncompressed formats go
+ *     through upstream rsx_texture_decode (deswizzle + channel
+ *     order); DXT1/3/5 are CPU-decoded here because A14 has no BC
+ *     sampling (handing BC to Metal aborts -- TextureFormats.swift).
+ * Indexed draws, depth test/mask, colour mask, alpha test and
+ * scissor are honoured.  No stencil, no culling (both faces draw:
+ * visibility over correctness for a first game screen), no guest
+ * shaders, one texture unit.  A per-frame pixel budget caps the
+ * rasteriser so a heavy 3D frame cannot wedge the FIFO walker
+ * thread the frame clock drives this from.
+ *
+ * Threading: backend callbacks and ps3native_present_frame() run on
+ * the frame-clock/FIFO thread; the shell reads the front buffer from
+ * its render thread.  Triple buffering + an atomic front index keep
+ * that race to at most a torn frame, never a freed/resized buffer.
+ */
+#include "guest_present.h"
+#if !__has_include("rsx_commands.h")
+/* Tools tree without RSX headers (synthetic test fixture): present
+ * ABI exists, init reports unavailable, boot stays headless. Real
+ * packages bundle libs/video headers and take the full path below. */
+#include <stdio.h>
+int ps3native_present_init(uint32_t w, uint32_t h) {
+    (void)w; (void)h;
+    printf("[present] RSX headers missing, headless\n");
+    return -1;
+}
+void ps3native_present_frame(void) {}
+const void *ps3native_guest_frame_pixels(void) { return 0; }
+uint32_t ps3native_guest_frame_width(void) { return 0; }
+uint32_t ps3native_guest_frame_height(void) { return 0; }
+uint64_t ps3native_guest_frame_counter(void) { return 0; }
+#else
+
+#include <stdatomic.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "rsx_commands.h"
+#include "rsx_texture_layout.h"
+#include "rsx_vertex_fetch.h"
+
+/* ------------------------------------------------------------------ */
+/* State                                                               */
+
+#define PRESENT_BUFFERS 3
+#define PRESENT_MAX_DIM 1920u
+/* ~9 full 720p screens of fill per frame, then draws are dropped
+ * (counted + logged) instead of stalling the guest. */
+#define PRESENT_PIXEL_BUDGET (9u * 1280u * 720u)
+#define TEX_CACHE_ENTRIES 8
+
+typedef struct {
+    u32 key_offset, key_format, key_rect, key_control1, key_checksum;
+    u8 *rgba;               /* tex_w * tex_h * 4, R,G,B,A */
+    u32 tex_w, tex_h;
+    u64 last_use;
+    int valid;
+} TexEntry;
+
+typedef struct {
+    u32 *fb[PRESENT_BUFFERS];   /* BGRA8 as u32: 0xAARRGGBB in LE mem */
+    float *depth;
+    u32 width, height;
+    atomic_int front;           /* index the shell reads */
+    int back;                   /* index being drawn (FIFO thread) */
+    int dirty;                  /* cleared/drawn since last publish */
+    atomic_ullong counter;
+    const rsx_state *state;
+    u32 clear_argb;
+    u64 frames, draws, clears, textured_draws, dropped_draws;
+    u64 pixels_this_frame;
+    TexEntry tex[TEX_CACHE_ENTRIES];
+    u64 tex_clock;
+    int logged_stencil, logged_budget;
+} Present;
+
+static Present s_p;
+
+/* ------------------------------------------------------------------ */
+/* Small helpers                                                       */
+
+static float clamp01(float v) { return v < 0.0f ? 0.0f : (v > 1.0f ? 1.0f : v); }
+static u8 to_u8(float v) { return (u8)(clamp01(v) * 255.0f + 0.5f); }
+static float fabsf_(float v) { return v < 0.0f ? -v : v; }
+
+static int depth_passes(u32 func, float src, float dst)
+{
+    switch (func) {
+    case 0x0200: return 0;              /* NEVER    */
+    case 0x0201: return src <  dst;     /* LESS     */
+    case 0x0202: return src == dst;     /* EQUAL    */
+    case 0x0203: return src <= dst;     /* LEQUAL   */
+    case 0x0204: return src >  dst;     /* GREATER  */
+    case 0x0205: return src != dst;     /* NOTEQUAL */
+    case 0x0206: return src >= dst;     /* GEQUAL   */
+    default:     return 1;              /* ALWAYS / unset */
+    }
+}
+
+static int alpha_passes(u32 func, float a, float ref)
+{
+    switch (func) {
+    case 0x0200: return 0;
+    case 0x0201: return a <  ref;
+    case 0x0202: return a == ref;
+    case 0x0203: return a <= ref;
+    case 0x0204: return a >  ref;
+    case 0x0205: return a != ref;
+    case 0x0206: return a >= ref;
+    default:     return 1;
+    }
+}
+
+/* GL blend factor enum -> multiplier for one channel. */
+static float blend_factor(u32 f, float src_c, float dst_c,
+                          float src_a, float dst_a)
+{
+    switch (f) {
+    case 0x0000: return 0.0f;                       /* ZERO */
+    case 0x0001: return 1.0f;                       /* ONE */
+    case 0x0300: return src_c;                      /* SRC_COLOR */
+    case 0x0301: return 1.0f - src_c;
+    case 0x0302: return src_a;                      /* SRC_ALPHA */
+    case 0x0303: return 1.0f - src_a;
+    case 0x0304: return dst_a;                      /* DST_ALPHA */
+    case 0x0305: return 1.0f - dst_a;
+    case 0x0306: return dst_c;                      /* DST_COLOR */
+    case 0x0307: return 1.0f - dst_c;
+    case 0x0308: {                                 /* SRC_ALPHA_SATURATE */
+        float m = 1.0f - dst_a;
+        return src_a < m ? src_a : m;
+    }
+    default:     return 1.0f;
+    }
+}
+
+/* ------------------------------------------------------------------ */
+/* Texture decode (unit sampled with texcoord0)                        */
+
+/* BC1/2/3 (DXT1/3/5) block decode to RGBA8.  Payload layout is the
+ * standard little-endian BC layout: upstream copies it verbatim into
+ * a Metal BC texture on macOS, so guest bytes need no swapping. */
+static void bc_color(u16 c, u8 rgb[3])
+{
+    rgb[0] = (u8)(((c >> 11) & 31u) * 255u / 31u);
+    rgb[1] = (u8)(((c >> 5) & 63u) * 255u / 63u);
+    rgb[2] = (u8)((c & 31u) * 255u / 31u);
+}
+
+static void decode_bc(const u8 *src, u32 w, u32 h, int kind, u8 *dst)
+{
+    const u32 block_bytes = (kind == 1) ? 8u : 16u;
+    const u32 bw = (w + 3u) / 4u, bh = (h + 3u) / 4u;
+    for (u32 by = 0; by < bh; by++)
+        for (u32 bx = 0; bx < bw; bx++) {
+            const u8 *blk = src + ((size_t)by * bw + bx) * block_bytes;
+            const u8 *col = blk + (kind == 1 ? 0 : 8);
+            u16 c0 = (u16)(col[0] | (col[1] << 8));
+            u16 c1 = (u16)(col[2] | (col[3] << 8));
+            u32 bits = (u32)col[4] | ((u32)col[5] << 8) |
+                       ((u32)col[6] << 16) | ((u32)col[7] << 24);
+            u8 pal[4][4];
+            bc_color(c0, pal[0]); pal[0][3] = 255;
+            bc_color(c1, pal[1]); pal[1][3] = 255;
+            if (c0 > c1 || kind != 1) {
+                for (int k = 0; k < 3; k++) {
+                    pal[2][k] = (u8)((2u * pal[0][k] + pal[1][k]) / 3u);
+                    pal[3][k] = (u8)((pal[0][k] + 2u * pal[1][k]) / 3u);
+                }
+                pal[2][3] = pal[3][3] = 255;
+            } else {
+                for (int k = 0; k < 3; k++)
+                    pal[2][k] = (u8)(((u32)pal[0][k] + pal[1][k]) / 2u);
+                pal[2][3] = 255;
+                pal[3][0] = pal[3][1] = pal[3][2] = pal[3][3] = 0;
+            }
+            /* BC3 alpha: two endpoints + 3-bit indices. */
+            u8 alpha_pal[8];
+            if (kind == 3) {
+                u32 a0 = blk[0], a1 = blk[1];
+                alpha_pal[0] = (u8)a0; alpha_pal[1] = (u8)a1;
+                if (a0 > a1)
+                    for (int i = 1; i < 7; i++)
+                        alpha_pal[1 + i] = (u8)(((7u - (u32)i) * a0 +
+                                                 (u32)i * a1) / 7u);
+                else {
+                    for (int i = 1; i < 5; i++)
+                        alpha_pal[1 + i] = (u8)(((5u - (u32)i) * a0 +
+                                                 (u32)i * a1) / 5u);
+                    alpha_pal[6] = 0; alpha_pal[7] = 255;
+                }
+            }
+            for (u32 y = 0; y < 4; y++)
+                for (u32 x = 0; x < 4; x++) {
+                    u32 px = bx * 4u + x, py = by * 4u + y;
+                    if (px >= w || py >= h) continue;
+                    u32 idx = (bits >> (2u * (y * 4u + x))) & 3u;
+                    u8 *d = dst + ((size_t)py * w + px) * 4u;
+                    d[0] = pal[idx][0]; d[1] = pal[idx][1];
+                    d[2] = pal[idx][2]; d[3] = pal[idx][3];
+                    if (kind == 2) {        /* BC2: explicit 4-bit alpha */
+                        u8 nib = (x & 1u) ? (u8)(blk[y * 2u + x / 2u] >> 4)
+                                          : (u8)(blk[y * 2u + x / 2u] & 15u);
+                        d[3] = (u8)(nib * 17u);
+                    } else if (kind == 3) {
+                        u32 bit = 16u + 3u * (y * 4u + x);
+                        u32 abits = (u32)blk[bit / 8u] |
+                                    ((u32)blk[bit / 8u + 1u] << 8);
+                        d[3] = alpha_pal[(abits >> (bit % 8u)) & 7u];
+                    }
+                }
+        }
+}
+
+static float half_to_float(u16 hbits)
+{
+    u32 sgn = (hbits >> 15) & 1u, exp = (hbits >> 10) & 31u;
+    u32 man = hbits & 1023u, f;
+    if (exp == 0)       f = sgn << 31;
+    else if (exp == 31) f = (sgn << 31) | 0x7F800000u | (man << 13);
+    else f = (sgn << 31) | ((exp - 15u + 127u) << 23) | (man << 13);
+    float out; memcpy(&out, &f, 4); return out;
+}
+
+/* Decoded (non-BC) rows -> RGBA8, whatever width rsx_texture_decode
+ * produced.  Float/depth formats clamp to [0,1] -- a first-screen
+ * approximation, never a crash. */
+static void splay_to_rgba(const u8 *src, u32 w, u32 h,
+                          const rsx_tex_layout *tl, u8 *dst)
+{
+    const u32 dbpp = tl->dst_bytes_per_texel;
+    for (u32 i = 0; i < w * h; i++) {
+        const u8 *sp = src + (size_t)i * dbpp;
+        u8 *dp = dst + (size_t)i * 4u;
+        switch (tl->fmt) {
+        case RSX_TEXFMT_R8G8B8A8:
+            dp[0] = sp[0]; dp[1] = sp[1]; dp[2] = sp[2]; dp[3] = sp[3];
+            break;
+        case RSX_TEXFMT_R8G8:
+            dp[0] = sp[0]; dp[1] = sp[1]; dp[2] = 0; dp[3] = 255;
+            break;
+        case RSX_TEXFMT_R16: {
+            u16 v = (u16)(sp[0] | (sp[1] << 8));
+            dp[0] = (u8)(v >> 8); dp[1] = dp[2] = 0; dp[3] = 255;
+            break;
+        }
+        case RSX_TEXFMT_R16G16: {
+            dp[0] = sp[1]; dp[1] = sp[3]; dp[2] = 0; dp[3] = 255;
+            break;
+        }
+        case RSX_TEXFMT_R16G16F: case RSX_TEXFMT_R16G16B16A16F: {
+            u32 n = dbpp / 2u;
+            for (u32 k = 0; k < 4; k++) {
+                if (k < n) {
+                    u16 v = (u16)(sp[k * 2u] | (sp[k * 2u + 1u] << 8));
+                    dp[k] = to_u8(half_to_float(v));
+                } else dp[k] = (k == 3) ? 255 : 0;
+            }
+            break;
+        }
+        case RSX_TEXFMT_R32F: case RSX_TEXFMT_R32G32B32A32F: {
+            u32 n = dbpp / 4u;
+            for (u32 k = 0; k < 4; k++) {
+                if (k < n) {
+                    float v; memcpy(&v, sp + k * 4u, 4);
+                    dp[k] = to_u8(v);
+                } else dp[k] = (k == 3) ? 255 : 0;
+            }
+            break;
+        }
+        default: /* R8 */
+            dp[0] = sp[0]; dp[1] = dp[2] = 0; dp[3] = 255;
+            break;
+        }
+    }
+}
+
+static u32 tex_checksum(const u8 *p, size_t bytes)
+{
+    /* Sampled FNV-1a: catches animated/video textures reusing an
+     * offset without hashing megabytes per draw. */
+    u32 h = 2166136261u;
+    size_t spots[3] = {0, bytes / 2, bytes > 64 ? bytes - 64 : 0};
+    for (int s = 0; s < 3; s++) {
+        size_t n = bytes - spots[s] < 64 ? bytes - spots[s] : 64;
+        for (size_t i = 0; i < n; i++) {
+            h ^= p[spots[s] + i];
+            h *= 16777619u;
+        }
+    }
+    return h;
+}
+
+/* Lowest enabled texture unit, decoded (cached), or NULL. */
+static const TexEntry *sampled_texture(const rsx_state *st)
+{
+    if (!st || !vm_base) return NULL;
+    const rsx_texture_state *t = NULL;
+    for (u32 i = 0; i < RSX_MAX_TEXTURES; i++) {
+        const rsx_texture_state *cand = &st->textures[i];
+        if ((cand->control0 & 0x80000000u) && cand->offset) { t = cand; break; }
+    }
+    if (!t) return NULL;
+    u32 w = (t->image_rect >> 16) & 0xFFFFu;
+    u32 h = t->image_rect & 0xFFFFu;
+    if (!w || !h || w > 4096u || h > 4096u) return NULL;
+    u32 ea = cellGcmResolveLocated((t->format & 3u) == 1u, t->offset);
+    if (ea == 0xFFFFFFFFu) return NULL;
+    const u8 *src = vm_base + ea;
+    const u32 fmt = (t->format >> 8) & 0xFFu;
+
+    rsx_tex_layout tl;
+    rsx_texture_layout_pitched(fmt, w, h, t->control3 & 0xFFFFFu, &tl);
+    size_t src_bytes = tl.compressed
+        ? (size_t)tl.row_bytes * tl.rows
+        : (size_t)(tl.swizzled ? tl.row_bytes * h
+                               : tl.row_bytes * (h - 1u) + w * tl.bytes_per_texel);
+    u32 csum = tex_checksum(src, src_bytes);
+
+    TexEntry *slot = NULL, *oldest = NULL;
+    for (int i = 0; i < TEX_CACHE_ENTRIES; i++) {
+        TexEntry *e = &s_p.tex[i];
+        if (e->valid && e->key_offset == t->offset &&
+            e->key_format == t->format && e->key_rect == t->image_rect &&
+            e->key_control1 == t->control1 && e->key_checksum == csum) {
+            e->last_use = ++s_p.tex_clock;
+            return e;
+        }
+        if (!e->valid && !slot) slot = e;
+        if (!oldest || e->last_use < oldest->last_use) oldest = e;
+    }
+    if (!slot) slot = oldest;
+
+    u8 *rgba = (u8 *)realloc(slot->rgba, (size_t)w * h * 4u);
+    if (!rgba) return NULL;
+    slot->rgba = rgba;
+
+    if (tl.compressed) {
+        int kind = tl.fmt == RSX_TEXFMT_BC1 ? 1
+                 : tl.fmt == RSX_TEXFMT_BC2 ? 2 : 3;
+        decode_bc(src, w, h, kind, rgba);
+    } else if (tl.fmt == RSX_TEXFMT_R8G8B8A8) {
+        rsx_texture_decode(rgba, w * 4u, src, w, h, &tl,
+                           rsx_texture_argb_is_rgba());
+    } else {
+        u8 *tmp = (u8 *)malloc((size_t)tl.dst_row_bytes * h);
+        if (!tmp) return NULL;
+        rsx_texture_decode(tmp, tl.dst_row_bytes, src, w, h, &tl, 0);
+        splay_to_rgba(tmp, w, h, &tl, rgba);
+        free(tmp);
+    }
+
+    /* TEXTURE_CONTROL1 crossbar: selectors for A,R,G,B outputs into
+     * the decoded R,G,B,A lanes (or forced 0/1). */
+    u8 sel[4];
+    rsx_texture_component_remap(t->control1, fmt & 0x9Fu, sel);
+    static const u8 identity[4] = {3, 0, 1, 2};
+    if (memcmp(sel, identity, 4) != 0) {
+        for (u32 i = 0; i < w * h; i++) {
+            u8 in[4] = {rgba[i * 4u], rgba[i * 4u + 1u],
+                        rgba[i * 4u + 2u], rgba[i * 4u + 3u]};
+            u8 out[4];
+            for (int k = 0; k < 4; k++) {
+                u8 s = sel[k];
+                out[k] = s < 4 ? in[s] : (s == RSX_REMAP_ONE ? 255 : 0);
+            }
+            rgba[i * 4u]     = out[1];  /* R */
+            rgba[i * 4u + 1u] = out[2]; /* G */
+            rgba[i * 4u + 2u] = out[3]; /* B */
+            rgba[i * 4u + 3u] = out[0]; /* A */
+        }
+    }
+
+    slot->key_offset = t->offset;
+    slot->key_format = t->format;
+    slot->key_rect = t->image_rect;
+    slot->key_control1 = t->control1;
+    slot->key_checksum = csum;
+    slot->tex_w = w; slot->tex_h = h;
+    slot->valid = 1;
+    slot->last_use = ++s_p.tex_clock;
+    return slot;
+}
+
+/* ------------------------------------------------------------------ */
+/* Rasteriser                                                          */
+
+typedef struct {
+    float x, y, z;      /* screen pixels + window z */
+    float invw;
+    float r, g, b, a;   /* premultiplied by invw at fill time */
+    float u, v;
+} Vertex;
+
+static int make_vertex(const rsx_state *st, u32 vi, Vertex *out)
+{
+    float pos[4], col[4], tc[4];
+    rsx_fetch_attrib(st, 0, vi, pos);
+    rsx_fetch_attrib(st, 3, vi, col);
+    rsx_fetch_attrib(st, 8, vi, tc);
+
+    /* MVP heuristic, same as the Metal built-in shader: constant
+     * rows 0..3, identity when all zero. */
+    float m[4][4];
+    int nonzero = 0;
+    for (int r = 0; r < 4; r++)
+        for (int c = 0; c < 4; c++) {
+            m[r][c] = st->vertex_constants[r][c];
+            if (m[r][c] != 0.0f) nonzero = 1;
+        }
+    float clip[4];
+    if (nonzero) {
+        for (int r = 0; r < 4; r++)
+            clip[r] = m[r][0] * pos[0] + m[r][1] * pos[1] +
+                      m[r][2] * pos[2] + m[r][3] * pos[3];
+    } else {
+        clip[0] = pos[0]; clip[1] = pos[1];
+        clip[2] = pos[2]; clip[3] = pos[3];
+    }
+    if (!(clip[3] > 1e-6f)) return 0;   /* behind / degenerate w */
+    float invw = 1.0f / clip[3];
+    float ndcx = clip[0] * invw, ndcy = clip[1] * invw;
+    float ndcz = clip[2] * invw;
+    if (fabsf_(ndcx) > 16.0f || fabsf_(ndcy) > 16.0f) return 0;
+
+    /* RSX viewport: window = ndc * scale + offset (pixels, y down
+     * via negative scale), rescaled when the surface the guest
+     * named differs from our fixed framebuffer.  Unset (zero scale)
+     * means full-target. */
+    float sx, sy, sz;
+    if (st->viewport_scale[0] != 0.0f && st->viewport_scale[1] != 0.0f) {
+        float rx = st->surface_clip_w
+            ? (float)s_p.width / (float)st->surface_clip_w : 1.0f;
+        float ry = st->surface_clip_h
+            ? (float)s_p.height / (float)st->surface_clip_h : 1.0f;
+        sx = (ndcx * st->viewport_scale[0] + st->viewport_offset[0]) * rx;
+        sy = (ndcy * st->viewport_scale[1] + st->viewport_offset[1]) * ry;
+        sz = st->viewport_scale[2] != 0.0f
+            ? ndcz * st->viewport_scale[2] + st->viewport_offset[2]
+            : ndcz;
+    } else {
+        sx = (ndcx * 0.5f + 0.5f) * (float)s_p.width;
+        sy = (-ndcy * 0.5f + 0.5f) * (float)s_p.height;
+        sz = ndcz;
+    }
+    out->x = sx; out->y = sy; out->z = sz; out->invw = invw;
+    out->r = col[0]; out->g = col[1]; out->b = col[2]; out->a = col[3];
+    out->u = tc[0]; out->v = tc[1];
+    return 1;
+}
+
+static void plot_pixel(const rsx_state *st, const TexEntry *tex,
+                       long x, long y, float z,
+                       float r, float g, float b, float a,
+                       float u, float v)
+{
+    if (x < 0 || y < 0 || x >= (long)s_p.width || y >= (long)s_p.height)
+        return;
+    if (st->scissor_w && st->scissor_h) {
+        /* Scissor is in surface pixels; scale like the viewport. */
+        float rx = st->surface_clip_w
+            ? (float)s_p.width / (float)st->surface_clip_w : 1.0f;
+        float ry = st->surface_clip_h
+            ? (float)s_p.height / (float)st->surface_clip_h : 1.0f;
+        long sx0 = (long)(st->scissor_x * rx), sy0 = (long)(st->scissor_y * ry);
+        long sx1 = sx0 + (long)(st->scissor_w * rx);
+        long sy1 = sy0 + (long)(st->scissor_h * ry);
+        if (x < sx0 || y < sy0 || x >= sx1 || y >= sy1) return;
+    }
+    size_t idx = (size_t)y * s_p.width + (size_t)x;
+    if (st->depth_test_enable && s_p.depth) {
+        if (!depth_passes(st->depth_func, z, s_p.depth[idx])) return;
+        if (st->depth_mask) s_p.depth[idx] = z;
+    }
+
+    float sr = r, sg = g, sb = b, sa = a;
+    if (tex) {
+        /* Nearest, wrapping: menus/video land inside [0,1) anyway. */
+        long tx = (long)(u * (float)tex->tex_w);
+        long ty = (long)(v * (float)tex->tex_h);
+        tx %= (long)tex->tex_w; if (tx < 0) tx += (long)tex->tex_w;
+        ty %= (long)tex->tex_h; if (ty < 0) ty += (long)tex->tex_h;
+        const u8 *px = tex->rgba + ((size_t)ty * tex->tex_w + (size_t)tx) * 4u;
+        sr *= px[0] / 255.0f; sg *= px[1] / 255.0f;
+        sb *= px[2] / 255.0f; sa *= px[3] / 255.0f;
+    }
+    if (st->alpha_test_enable &&
+        !alpha_passes(st->alpha_func, sa, st->alpha_ref / 255.0f))
+        return;
+
+    u32 dst = s_p.fb[s_p.back][idx];
+    float dr = ((dst >> 16) & 0xFFu) / 255.0f;
+    float dg = ((dst >> 8) & 0xFFu) / 255.0f;
+    float db = (dst & 0xFFu) / 255.0f;
+    float da = ((dst >> 24) & 0xFFu) / 255.0f;
+
+    float orr = sr, og = sg, ob = sb, oa = sa;
+    if (st->blend_enable) {
+        float sf_r = blend_factor(st->blend_sfactor, sr, dr, sa, da);
+        float sf_g = blend_factor(st->blend_sfactor, sg, dg, sa, da);
+        float sf_b = blend_factor(st->blend_sfactor, sb, db, sa, da);
+        float sf_a = blend_factor(st->blend_sfactor, sa, da, sa, da);
+        float df_r = blend_factor(st->blend_dfactor, sr, dr, sa, da);
+        float df_g = blend_factor(st->blend_dfactor, sg, dg, sa, da);
+        float df_b = blend_factor(st->blend_dfactor, sb, db, sa, da);
+        float df_a = blend_factor(st->blend_dfactor, sa, da, sa, da);
+        switch (st->blend_equation) {
+        case 0x8008: /* MIN */
+            orr = sr < dr ? sr : dr; og = sg < dg ? sg : dg;
+            ob = sb < db ? sb : db; oa = sa < da ? sa : da;
+            break;
+        case 0x8007: /* MAX */
+            orr = sr > dr ? sr : dr; og = sg > dg ? sg : dg;
+            ob = sb > db ? sb : db; oa = sa > da ? sa : da;
+            break;
+        case 0x800A: /* SUBTRACT */
+            orr = sr * sf_r - dr * df_r; og = sg * sf_g - dg * df_g;
+            ob = sb * sf_b - db * df_b; oa = sa * sf_a - da * df_a;
+            break;
+        case 0x800B: /* REVERSE_SUBTRACT */
+            orr = dr * df_r - sr * sf_r; og = dg * df_g - sg * sf_g;
+            ob = db * df_b - sb * sf_b; oa = da * df_a - sa * sf_a;
+            break;
+        default:     /* ADD */
+            orr = sr * sf_r + dr * df_r; og = sg * sf_g + dg * df_g;
+            ob = sb * sf_b + db * df_b; oa = sa * sf_a + da * df_a;
+            break;
+        }
+    }
+
+    /* Colour mask bits: [0] B, [8] G, [16] R, [24] A (byte = enable).
+     * Zero mask word = unset in the legacy state; treat as all on. */
+    u32 mask = st->color_mask ? st->color_mask : 0x01010101u;
+    u32 out = dst;
+    if (mask & 0x00010000u) out = (out & ~0x00FF0000u) | ((u32)to_u8(orr) << 16);
+    if (mask & 0x00000100u) out = (out & ~0x0000FF00u) | ((u32)to_u8(og) << 8);
+    if (mask & 0x00000001u) out = (out & ~0x000000FFu) | (u32)to_u8(ob);
+    if (mask & 0x01000000u) out = (out & ~0xFF000000u) | ((u32)to_u8(oa) << 24);
+    s_p.fb[s_p.back][idx] = out;
+}
+
+static void fill_triangle(const rsx_state *st, const TexEntry *tex,
+                          const Vertex *a, const Vertex *b, const Vertex *c)
+{
+    float area = (b->x - a->x) * (c->y - a->y) -
+                 (b->y - a->y) * (c->x - a->x);
+    if (area == 0.0f) return;
+    float inv_area = 1.0f / area;
+
+    float lox = a->x < b->x ? (a->x < c->x ? a->x : c->x)
+                            : (b->x < c->x ? b->x : c->x);
+    float hix = a->x > b->x ? (a->x > c->x ? a->x : c->x)
+                            : (b->x > c->x ? b->x : c->x);
+    float loy = a->y < b->y ? (a->y < c->y ? a->y : c->y)
+                            : (b->y < c->y ? b->y : c->y);
+    float hiy = a->y > b->y ? (a->y > c->y ? a->y : c->y)
+                            : (b->y > c->y ? b->y : c->y);
+    long x0 = (long)lox, y0 = (long)loy;
+    long x1 = (long)hix + 1, y1 = (long)hiy + 1;
+    if (x0 < 0) x0 = 0;
+    if (y0 < 0) y0 = 0;
+    if (x1 > (long)s_p.width) x1 = (long)s_p.width;
+    if (y1 > (long)s_p.height) y1 = (long)s_p.height;
+    if (x1 <= x0 || y1 <= y0) return;
+
+    u64 bbox = (u64)(x1 - x0) * (u64)(y1 - y0);
+    if (s_p.pixels_this_frame + bbox > PRESENT_PIXEL_BUDGET) {
+        s_p.dropped_draws++;
+        if (!s_p.logged_budget) {
+            s_p.logged_budget = 1;
+            fprintf(stderr, "[present] pixel budget hit; dropping "
+                            "draws this frame (software raster)\n");
+            fflush(stderr);
+        }
+        return;
+    }
+    s_p.pixels_this_frame += bbox;
+
+    for (long y = y0; y < y1; y++)
+        for (long x = x0; x < x1; x++) {
+            float px = (float)x + 0.5f, py = (float)y + 0.5f;
+            float w0 = (b->x - a->x) * (py - a->y) -
+                       (b->y - a->y) * (px - a->x);
+            float w1 = (c->x - b->x) * (py - b->y) -
+                       (c->y - b->y) * (px - b->x);
+            float w2 = (a->x - c->x) * (py - c->y) -
+                       (a->y - c->y) * (px - c->x);
+            int neg = (w0 < 0) || (w1 < 0) || (w2 < 0);
+            int pos = (w0 > 0) || (w1 > 0) || (w2 > 0);
+            if (neg && pos) continue;
+            float la = w1 * inv_area, lb = w2 * inv_area, lc = w0 * inv_area;
+            /* Perspective-correct: interpolate attr/w and 1/w. */
+            float iw = la * a->invw + lb * b->invw + lc * c->invw;
+            if (!(iw > 0.0f)) continue;
+            float wa = la * a->invw / iw, wb = lb * b->invw / iw;
+            float wc = lc * c->invw / iw;
+            plot_pixel(st, tex, x, y,
+                       la * a->z + lb * b->z + lc * c->z,
+                       wa * a->r + wb * b->r + wc * c->r,
+                       wa * a->g + wb * b->g + wc * c->g,
+                       wa * a->b + wb * b->b + wc * c->b,
+                       wa * a->a + wb * b->a + wc * c->a,
+                       wa * a->u + wb * b->u + wc * c->u,
+                       wa * a->v + wb * b->v + wc * c->v);
+        }
+}
+
+static void draw_line(const rsx_state *st, const TexEntry *tex,
+                      const Vertex *a, const Vertex *b)
+{
+    float dx = b->x - a->x, dy = b->y - a->y;
+    float adx = fabsf_(dx), ady = fabsf_(dy);
+    long steps = (long)(adx > ady ? adx : ady);
+    if (steps <= 0) steps = 1;
+    if (steps > 8192) steps = 8192;
+    for (long i = 0; i <= steps; i++) {
+        float t = (float)i / (float)steps;
+        plot_pixel(st, tex,
+                   (long)(a->x + dx * t), (long)(a->y + dy * t),
+                   a->z + (b->z - a->z) * t,
+                   a->r + (b->r - a->r) * t, a->g + (b->g - a->g) * t,
+                   a->b + (b->b - a->b) * t, a->a + (b->a - a->a) * t,
+                   a->u + (b->u - a->u) * t, a->v + (b->v - a->v) * t);
+    }
+}
+
+/* Expand one primitive stream.  resolve(seq) -> guest vertex index. */
+typedef u32 (*IndexFn)(const rsx_state *st, u32 seq, u32 base);
+
+static u32 resolve_linear(const rsx_state *st, u32 seq, u32 base)
+{
+    (void)st; return base + seq;
+}
+
+static u32 resolve_indexed(const rsx_state *st, u32 seq, u32 base)
+{
+    /* Same decoding as the Metal backend's resolve_indexed:
+     * index_array_offset bits [7:4] select u32 (0) vs u16 (1). */
+    if (!vm_base) return 0;
+    int u16type = ((st->index_array_offset >> 4) & 0xFu) == 1;
+    u32 off = st->index_array_offset & ~0xFFu;
+    u32 ea = cellGcmResolveOffset(off) +
+             (base + seq) * (u16type ? 2u : 4u);
+    const u8 *p = vm_base + ea;
+    return u16type ? (u32)((p[0] << 8) | p[1])
+                   : (u32)(((u32)p[0] << 24) | ((u32)p[1] << 16) |
+                           ((u32)p[2] << 8) | p[3]);
+}
+
+static void draw_stream(u32 prim, u32 base, u32 count, IndexFn resolve)
+{
+    const rsx_state *st = s_p.state;
+    if (!st || !s_p.fb[s_p.back] || count == 0) return;
+    if (st->stencil_test_enable && !s_p.logged_stencil) {
+        s_p.logged_stencil = 1;
+        fprintf(stderr, "[present] stencil test on; ignored "
+                        "(software backend has no stencil)\n");
+        fflush(stderr);
+    }
+    const TexEntry *tex = st->vertex_attribs[8].enabled
+        ? sampled_texture(st) : NULL;
+    s_p.draws++;
+    if (tex) s_p.textured_draws++;
+    s_p.dirty = 1;
+
+#define VERT(seq, out) make_vertex(st, resolve(st, (seq), base), (out))
+#define TRI(s0, s1, s2) do {                                            \
+        Vertex va, vb, vc;                                              \
+        if (VERT(s0, &va) && VERT(s1, &vb) && VERT(s2, &vc))            \
+            fill_triangle(st, tex, &va, &vb, &vc);                      \
+    } while (0)
+
+    switch (prim) {
+    case RSX_PRIMITIVE_POINTS:
+        for (u32 i = 0; i < count; i++) {
+            Vertex v;
+            if (VERT(i, &v))
+                plot_pixel(st, tex, (long)v.x, (long)v.y, v.z,
+                           v.r, v.g, v.b, v.a, v.u, v.v);
+        }
+        break;
+    case RSX_PRIMITIVE_LINES:
+        for (u32 i = 0; i + 1 < count; i += 2) {
+            Vertex va, vb;
+            if (VERT(i, &va) && VERT(i + 1, &vb)) draw_line(st, tex, &va, &vb);
+        }
+        break;
+    case RSX_PRIMITIVE_LINE_STRIP:
+    case RSX_PRIMITIVE_LINE_LOOP: {
+        u32 n = prim == RSX_PRIMITIVE_LINE_LOOP ? count : count - 1;
+        for (u32 i = 0; i < n; i++) {
+            Vertex va, vb;
+            if (VERT(i, &va) && VERT((i + 1) % count, &vb))
+                draw_line(st, tex, &va, &vb);
+        }
+        break;
+    }
+    case RSX_PRIMITIVE_TRIANGLES:
+        for (u32 i = 0; i + 2 < count; i += 3) TRI(i, i + 1, i + 2);
+        break;
+    case RSX_PRIMITIVE_TRIANGLE_STRIP:
+        for (u32 i = 0; i + 2 < count; i++) TRI(i, i + 1, i + 2);
+        break;
+    case RSX_PRIMITIVE_TRIANGLE_FAN:
+    case RSX_PRIMITIVE_POLYGON:
+        for (u32 i = 1; i + 1 < count; i++) TRI(0, i, i + 1);
+        break;
+    case RSX_PRIMITIVE_QUADS:
+        for (u32 i = 0; i + 3 < count; i += 4) {
+            TRI(i, i + 1, i + 2); TRI(i, i + 2, i + 3);
+        }
+        break;
+    case RSX_PRIMITIVE_QUAD_STRIP:
+        for (u32 i = 0; i + 3 < count; i += 2) {
+            TRI(i, i + 1, i + 3); TRI(i, i + 3, i + 2);
+        }
+        break;
+    default:
+        break;
+    }
+#undef TRI
+#undef VERT
+}
+
+/* ------------------------------------------------------------------ */
+/* rsx_backend vtable                                                  */
+
+static void present_clear(void *ud, u32 flags, u32 color, float depth,
+                          u8 stencil)
+{
+    (void)ud; (void)stencil;
+    s_p.clear_argb = color;
+    s_p.clears++;
+    s_p.dirty = 1;
+    u32 n = s_p.width * s_p.height;
+    if (s_p.depth && (flags & 0x01u))
+        for (u32 i = 0; i < n; i++) s_p.depth[i] = depth;
+    if (!s_p.fb[s_p.back] || !(flags & 0xF0u)) return;
+    /* CLEAR_SURFACE colour bits 0x10/0x20/0x40/0x80 = B/G/R/A. */
+    u32 *fb = s_p.fb[s_p.back];
+    u32 keep = 0, fill = 0;
+    if (flags & 0x10u) fill |= color & 0x000000FFu; else keep |= 0x000000FFu;
+    if (flags & 0x20u) fill |= color & 0x0000FF00u; else keep |= 0x0000FF00u;
+    if (flags & 0x40u) fill |= color & 0x00FF0000u; else keep |= 0x00FF0000u;
+    if (flags & 0x80u) fill |= color & 0xFF000000u; else keep |= 0xFF000000u;
+    if (!keep) {
+        for (u32 i = 0; i < n; i++) fb[i] = fill;
+    } else {
+        for (u32 i = 0; i < n; i++) fb[i] = (fb[i] & keep) | fill;
+    }
+}
+
+static void present_state(void *ud, const rsx_state *state)
+{
+    (void)ud;
+    s_p.state = state;
+}
+
+static void present_draw_arrays(void *ud, u32 prim, u32 first, u32 count)
+{
+    (void)ud;
+    draw_stream(prim, first, count, resolve_linear);
+}
+
+static void present_draw_indexed(void *ud, u32 prim, u32 offset, u32 count)
+{
+    (void)ud;
+    draw_stream(prim, offset, count, resolve_indexed);
+}
+
+static void present_publish(void *ud, u32 buffer_id)
+{
+    (void)ud; (void)buffer_id;
+    ps3native_present_frame();
+}
+
+static rsx_backend s_present_backend = {
+    .userdata          = &s_p,
+    .present           = present_publish,
+    .set_render_target = present_state,
+    .set_viewport      = present_state,
+    .set_vertex_attribs = present_state,
+    .clear             = present_clear,
+    .draw_arrays       = present_draw_arrays,
+    .draw_indexed      = present_draw_indexed,
+    /* bind_texture: sampled lazily at draw time from live state,
+     * so texture registers written after BEGIN_END still count. */
+};
+
+/* ------------------------------------------------------------------ */
+/* Public ABI                                                          */
+
+int ps3native_present_init(uint32_t width, uint32_t height)
+{
+    if (s_p.fb[0]) {            /* idempotent; keep buffers */
+        rsx_set_backend(&s_present_backend);
+        return 0;
+    }
+    if (!width) width = 1280;
+    if (!height) height = 720;
+    if (width > PRESENT_MAX_DIM) width = PRESENT_MAX_DIM;
+    if (height > PRESENT_MAX_DIM) height = PRESENT_MAX_DIM;
+    s_p.width = width;
+    s_p.height = height;
+    size_t pixels = (size_t)width * height;
+    for (int i = 0; i < PRESENT_BUFFERS; i++) {
+        s_p.fb[i] = (u32 *)calloc(pixels, sizeof(u32));
+        if (!s_p.fb[i]) return -1;
+        /* Opaque black until the guest's first clear. */
+        for (size_t k = 0; k < pixels; k++) s_p.fb[i][k] = 0xFF000000u;
+    }
+    s_p.depth = (float *)malloc(pixels * sizeof(float));
+    if (!s_p.depth) return -1;
+    for (size_t k = 0; k < pixels; k++) s_p.depth[k] = 1.0f;
+    atomic_store(&s_p.front, 0);
+    s_p.back = 1;
+    atomic_store(&s_p.counter, 0);
+    rsx_set_backend(&s_present_backend);
+    fprintf(stderr, "[present] software RSX backend up %ux%u BGRA8 "
+                    "(shell blits front buffer; DXT CPU-decoded)\n",
+            width, height);
+    fflush(stderr);
+    return 0;
+}
+
+void ps3native_present_frame(void)
+{
+    if (!s_p.fb[0] || !s_p.dirty) return;
+    s_p.dirty = 0;
+    int old_front = atomic_load(&s_p.front);
+    atomic_store(&s_p.front, s_p.back);
+    /* Next back buffer: neither the new front nor the one the shell
+     * was just reading. */
+    s_p.back = (0 + 1 + 2) - old_front - atomic_load(&s_p.front);
+    if (s_p.back < 0 || s_p.back >= PRESENT_BUFFERS ||
+        s_p.back == atomic_load(&s_p.front))
+        s_p.back = (atomic_load(&s_p.front) + 1) % PRESENT_BUFFERS;
+    /* Carry the published image forward: titles that clear every
+     * frame do not care, titles that draw incrementally do. */
+    memcpy(s_p.fb[s_p.back], s_p.fb[atomic_load(&s_p.front)],
+           (size_t)s_p.width * s_p.height * sizeof(u32));
+    s_p.frames++;
+    atomic_fetch_add(&s_p.counter, 1);
+    s_p.pixels_this_frame = 0;
+    if (s_p.frames == 1 || s_p.frames % 300 == 0) {
+        u32 centre = s_p.fb[atomic_load(&s_p.front)]
+            [(size_t)(s_p.height / 2) * s_p.width + s_p.width / 2];
+        fprintf(stderr, "[present] frame %llu draws %llu "
+                        "(textured %llu, dropped %llu) clears %llu "
+                        "centre BGRA %08X clear %08X\n",
+                (unsigned long long)s_p.frames,
+                (unsigned long long)s_p.draws,
+                (unsigned long long)s_p.textured_draws,
+                (unsigned long long)s_p.dropped_draws,
+                (unsigned long long)s_p.clears,
+                centre, s_p.clear_argb);
+        fflush(stderr);
+    }
+}
+
+const void *ps3native_guest_frame_pixels(void)
+{
+    if (!s_p.fb[0]) return NULL;
+    return s_p.fb[atomic_load(&s_p.front)];
+}
+
+uint32_t ps3native_guest_frame_width(void)  { return s_p.width; }
+uint32_t ps3native_guest_frame_height(void) { return s_p.height; }
+
+uint64_t ps3native_guest_frame_counter(void)
+{
+    return (uint64_t)atomic_load(&s_p.counter);
+}
+#endif /* rsx_commands.h present */

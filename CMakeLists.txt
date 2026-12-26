@@ -15,9 +15,14 @@ if(CMAKE_SYSTEM_NAME STREQUAL "iOS")
         templates/ios-app/PS3NativeApp.swift
         templates/ios-app/ContentView.swift
         templates/ios-app/MetalProofView.swift
+        templates/ios-app/GameScreenView.swift
         templates/ios-app/AudioProof.swift
         templates/ios-app/TextureFormats.swift
         templates/ios-app/GuestLoader.swift
+        templates/ios-app/HostBridge.swift
+        templates/ios-app/SettingsStore.swift
+        templates/ios-app/GameInfo.swift
+        templates/ios-app/SettingsView.swift
     )
     target_link_libraries(PS3Native PRIVATE
         psnative_core

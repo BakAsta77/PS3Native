@@ -56,9 +56,20 @@ Excluded, with reasons:
   unless PS3RECOMP_RSX_VULKAN=ON); needs Vulkan headers and a window.
   Its entry points are referenced only by excluded host code.
 * ``libs/video/rsx_metal_backend.m`` -- Objective-C Metal backend,
-  added by upstream only on Apple hosts.  Deferred to the shell stage,
-  where it must be wired to the shell's Metal view; stage 1 links
-  ``rsx_null_backend.c`` (included) so RSX work runs headless.
+  added by upstream only on Apple hosts.  Audited for iOS
+  2026-12-26 (docs/STAGE3_PRESENT.md): not usable as-is -- init
+  forces headless offscreen on TARGET_OS_IPHONE (no external
+  CAMetalLayer API), an unguarded ``NSWindow*`` and AppKit import,
+  BC1/2/3 handed to Metal unconditionally (validation abort on
+  A14), every draw-engine draw dropped without the
+  glslang/spirv-cross translator, and no Apple SDK in this build to
+  compile the .m against.  Stage 3 instead links our own software
+  present backend (``app/guest_present.c``, appended by
+  runtime_sources() below): it registers the rsx_backend vtable,
+  rasterises fixed-function + DXT-decoded textures into a BGRA8
+  framebuffer, and the shell blits the front buffer.  The null
+  backend stays included as the headless fallback the entry shim
+  may still init first; present_init replaces its registration.
 * ``runtime/ppu/**`` other than the four scaffold files -- same
   per-game/generated-header reason as tests.
 
@@ -78,10 +89,13 @@ unconditionally, and iOS has no SDL2 in this build.  Our own no-device
 shim (app/stubs/sdl_shim.c, header app/stubs/include/SDL2/SDL.h) is
 NOT part of runtime_sources() -- it is not upstream code -- but the
 caller must link it too, or the SDL_* symbols are undefined again.
-Use runtime_sources_with_shim() for the complete list.  It is a
-placeholder until the shell GameController/CoreAudio bridge exists:
-no controllers, audio open fails (cellAudio then continues silently
-and its mixer paces on the clock), no events, no keyboard.
+Use runtime_sources_with_shim() for the complete list.  Stage 3:
+the shim is backed by the shell host bridge
+(app/stubs/include/ps3native_host_bridge.h) -- GameController +
+touch HUD in, AVAudioEngine audio ring out.  Until the shell
+attaches it keeps the honest no-device fallback: no controllers,
+audio open fails (cellAudio then continues silently and its mixer
+paces on the clock), no events, no keyboard.
 """
 from __future__ import annotations
 
@@ -89,10 +103,17 @@ from pathlib import Path
 
 APP_DIR = Path(__file__).resolve().parent
 
-# Our SDL2 no-device shim; see module docstring.  Its header lives in
+# Our SDL2 shell-bridge shim; see module docstring.  Its header lives in
 # app/stubs/include/SDL2/SDL.h, reached via runtime_include_dirs().
 SDL_SHIM_SOURCE = APP_DIR / "stubs" / "sdl_shim.c"
 STUB_INCLUDE_DIR = APP_DIR / "stubs" / "include"
+
+# Our stage-3 present backend (app/guest_present.c/.h): software
+# rsx_backend + BGRA8 framebuffer the shell blits.  Not upstream
+# code, but runtime_sources() appends it so the pipeline's existing
+# source list picks it up with no pipeline change; the entry shim
+# only has to call ps3native_present_init/frame (guest_present.h).
+PRESENT_SOURCE = APP_DIR / "guest_present.c"
 
 # HLE library directories, in upstream CMake order.
 HLE_LIB_DIRS = (
@@ -201,8 +222,10 @@ def _excluded(rel: Path) -> bool:
 
 def runtime_sources(tools_root: Path) -> list[Path]:
     """Upstream runtime sources for guest.dylib, deterministically
-    sorted by path relative to tools_root.  Does not include our SDL
-    shim; see runtime_sources_with_shim()."""
+    sorted by path relative to tools_root, plus our stage-3 present
+    backend (PRESENT_SOURCE) appended last so upstream object
+    indices stay stable.  Does not include our SDL shim; see
+    runtime_sources_with_shim()."""
     root = _validate_root(tools_root)
     selected: set[Path] = set()
 
@@ -227,8 +250,12 @@ def runtime_sources(tools_root: Path) -> list[Path]:
             f"runtime sources: {', '.join(missing)}")
     selected.update(Path(rel) for rel in EXPLICIT_SOURCES)
 
+    if not PRESENT_SOURCE.is_file():
+        raise FileNotFoundError(
+            f"present backend missing: {PRESENT_SOURCE}")
     return [root / rel
-            for rel in sorted(selected, key=lambda p: p.as_posix())]
+            for rel in sorted(selected, key=lambda p: p.as_posix())] \
+        + [PRESENT_SOURCE]
 
 
 def runtime_sources_with_shim(tools_root: Path) -> list[Path]:

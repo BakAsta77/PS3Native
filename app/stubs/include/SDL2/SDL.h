@@ -6,17 +6,16 @@
  * runtime into the iOS guest.dylib needs SDL2 symbols.  There is no
  * SDL2 in the guest build (no Apple SDK, no bundled SDL), so
  * app/stubs/sdl_shim.c provides exactly the slice of the SDL2 API
- * those two files use, as an honest no-device backend:
+ * those two files use, backed by the shell host bridge
+ * (ps3native_host_bridge.h): GameController + touch HUD input and
+ * an AVAudioEngine-drained audio ring, presented as one virtual
+ * controller and one queue-mode audio device.  Until the shell
+ * attaches, behaviour is the honest no-device fallback:
  *
  *   - no game controllers (SDL_NumJoysticks() == 0, opens fail),
  *   - no audio device (SDL_OpenAudioDevice() fails; cellAudio logs
  *     it and continues silently, pacing its mixer on the clock),
  *   - no events, no keyboard focus, no keys pressed.
- *
- * This is a placeholder until the iOS shell bridges real input and
- * audio (GameController / touch HUD for cellPad, CoreAudio for
- * cellAudio) into the guest.  When that lands, this header/shim pair
- * is where the bridge hooks in -- or it gets replaced wholesale.
  * Do not grow this into a fake SDL2: add a declaration here only when
  * an included runtime file actually references it, and keep the
  * behaviour truthful about the missing device.
@@ -151,7 +150,7 @@ typedef enum SDL_Scancode {
 
 const Uint8 *SDL_GetKeyboardState(int *numkeys);
 
-/* --- game controllers (cellPad; shim: none attached) -------------- */
+/* --- game controllers (cellPad; bridge slots) ------------------- */
 typedef struct SDL_GameController SDL_GameController;
 typedef Sint32 SDL_JoystickID;
 
@@ -210,7 +209,7 @@ Uint8  SDL_GameControllerGetButton(SDL_GameController *gamecontroller,
 Sint16 SDL_GameControllerGetAxis(SDL_GameController *gamecontroller,
                                  SDL_GameControllerAxis axis);
 
-/* --- audio (cellAudio; shim: no device, open fails) --------------- */
+/* --- audio (cellAudio; bridge ring, queue mode) ------------------ */
 typedef Uint32 SDL_AudioDeviceID;
 typedef Uint16 SDL_AudioFormat;
 

@@ -14,6 +14,8 @@ import Foundation
 /// - `ps3native_guest_entry` : () -> Int32, 0 = ok. Called on demand.
 /// - `ps3native_guest_name`  : () -> UnsafePointer<CChar>? (demo guests)
 /// - `ps3native_guest_add`   : (Int32, Int32) -> Int32 (demo guests)
+/// - `ps3native_guest_frame_*` : stage-3 present framebuffer
+///   (app/guest_present.h); GameScreenView blits it when present.
 final class GuestLoader: ObservableObject {
     enum Status: Equatable {
         case notLoaded
@@ -26,12 +28,44 @@ final class GuestLoader: ObservableObject {
 
     @Published private(set) var status: Status = .notLoaded
     @Published private(set) var logLines: [String] = []
+    /// Input/audio/save bridge to the guest (stage 3). Attached on
+    /// dlopen; the touch HUD in ContentView drives it.
+    let bridge = HostBridge()
+
+    /// True when the guest exports the stage-3 frame ABI; drives
+    /// the game-screen panel in ContentView.
+    @Published private(set) var hasGameScreen = false
 
     private var handle: UnsafeMutableRawPointer?
     private typealias EntryFn = @convention(c) () -> Int32
     private typealias NameFn = @convention(c) () -> UnsafePointer<CChar>?
     private typealias AddFn = @convention(c) (Int32, Int32) -> Int32
+    private typealias FramePixelsFn =
+        @convention(c) () -> UnsafeRawPointer?
+    private typealias FrameDimFn = @convention(c) () -> UInt32
+    private typealias FrameCounterFn = @convention(c) () -> UInt64
     private var entryFn: EntryFn?
+    private var framePixelsFn: FramePixelsFn?
+    private var frameWidthFn: FrameDimFn?
+    private var frameHeightFn: FrameDimFn?
+    private var frameCounterFn: FrameCounterFn?
+
+    /// Latest published guest frame, or nil when the guest has no
+    /// present backend / has not published yet. Pixels are BGRA8,
+    /// row stride width*4, top row first; the pointer stays valid
+    /// for the guest's lifetime (triple-buffered guest side).
+    func guestFrame()
+        -> (pixels: UnsafeRawPointer, width: Int, height: Int,
+            counter: UInt64)? {
+        guard let framePixelsFn, let frameWidthFn,
+              let frameHeightFn, let frameCounterFn,
+              let pixels = framePixelsFn() else { return nil }
+        let width = Int(frameWidthFn())
+        let height = Int(frameHeightFn())
+        let counter = frameCounterFn()
+        guard width > 0, height > 0, counter > 0 else { return nil }
+        return (pixels, width, height, counter)
+    }
 
     var statusText: String {
         switch status {
@@ -111,6 +145,10 @@ final class GuestLoader: ObservableObject {
             appendLog("guest_add(20, 22) = \(addFn(20, 22))")
         }
 
+        bridge.log = { [weak self] line in self?.appendLog(line) }
+        bridge.attach(handle: opened)
+        attachFrameABI(handle: opened)
+
         status = .loaded(name: name)
         appendLog("guest loaded: \(name)")
     }
@@ -120,6 +158,11 @@ final class GuestLoader: ObservableObject {
     func play() {
         if entryFn == nil { load() }
         guard entryFn != nil else { return }
+        // Save/cache dirs + PS3_*_ROOT env must exist before the
+        // guest entry (runtime reads them once, lazily).
+        HostBridge.prepareEnvironmentAndDirectories { [weak self] line in
+            self?.appendLog(line)
+        }
         status = .running
         appendLog("PLAY: calling ps3native_guest_entry ...")
         let fn = entryFn!
@@ -145,12 +188,42 @@ final class GuestLoader: ObservableObject {
         appendLog("ps3native_guest_entry returned \(code)")
     }
 
+    /// Stage-3 present frame ABI (app/guest_present.h). All four
+    /// symbols or none; an older guest simply has no game screen.
+    private func attachFrameABI(handle: UnsafeMutableRawPointer) {
+        framePixelsFn = nil
+        frameWidthFn = nil
+        frameHeightFn = nil
+        frameCounterFn = nil
+        hasGameScreen = false
+        guard let pixelsSym = dlsym(handle, "ps3native_guest_frame_pixels"),
+              let widthSym = dlsym(handle, "ps3native_guest_frame_width"),
+              let heightSym = dlsym(handle, "ps3native_guest_frame_height"),
+              let counterSym = dlsym(handle, "ps3native_guest_frame_counter")
+        else {
+            appendLog("guest has no present frame ABI; no game screen")
+            return
+        }
+        framePixelsFn = unsafeBitCast(pixelsSym, to: FramePixelsFn.self)
+        frameWidthFn = unsafeBitCast(widthSym, to: FrameDimFn.self)
+        frameHeightFn = unsafeBitCast(heightSym, to: FrameDimFn.self)
+        frameCounterFn = unsafeBitCast(counterSym, to: FrameCounterFn.self)
+        hasGameScreen = true
+        appendLog("guest present frame ABI attached (game screen on)")
+    }
+
     func unload() {
+        bridge.detach()
         if let handle {
             dlclose(handle)
         }
         handle = nil
         entryFn = nil
+        framePixelsFn = nil
+        frameWidthFn = nil
+        frameHeightFn = nil
+        frameCounterFn = nil
+        hasGameScreen = false
         if status != .notLoaded {
             status = .notLoaded
         }
