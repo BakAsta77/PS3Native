@@ -147,3 +147,33 @@ class IsoExtractionTests(unittest.TestCase):
             data = json.loads(result.stdout)
             self.assertEqual(data["fileCount"], 2)
             self.assertEqual(data["executables"][0]["path"], "PS3_GAME/USRDIR/EBOOT.BIN")
+
+
+class LiftTests(unittest.TestCase):
+    def test_lift_orchestrates_ps3recomp_stages(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            tools = tmp_path / "ps3recomp" / "tools"
+            tools.mkdir(parents=True)
+            scripts = {
+                "ppu_loader.py": "import pathlib,sys; out=pathlib.Path(sys.argv[sys.argv.index('-o')+1]); (out/'EBOOT.functions.json').write_text('[]'); (out/'EBOOT.imports.json').write_text('[]')",
+                "ppu_lifter.py": "import pathlib,sys; out=pathlib.Path(sys.argv[sys.argv.index('--output')+1]); (out/'ppu_recomp_000.cpp').write_text('// lifted')",
+                "gen_hle_nids.py": "import pathlib,sys; pathlib.Path(sys.argv[sys.argv.index('--out')+1]).write_text('// nids')",
+                "extract_spu_images.py": "import pathlib,sys; out=pathlib.Path(sys.argv[sys.argv.index('-o')+1]); (out/'spu_0000.elf').write_bytes(b'\\x7fELF')",
+                "build_spu_workloads.py": "import pathlib,sys; pathlib.Path(sys.argv[sys.argv.index('--out')+1]).write_text('// spu')",
+            }
+            for name, body in scripts.items():
+                (tools / name).write_text(body)
+            elf = tmp_path / "EBOOT.elf"
+            elf.write_bytes(b"\x7fELFsynthetic")
+            out = tmp_path / "build"
+            result = subprocess.run(
+                [sys.executable, str(BUILDER), "lift", "--ps3recomp", str(tmp_path / "ps3recomp"),
+                 "--elf", str(elf), "--title-id", "TEST00000", "--out", str(out)],
+                check=False, capture_output=True, text=True,
+            )
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            manifest = json.loads((out / "lift-manifest.json").read_text())
+            self.assertEqual(manifest["ppuChunks"], ["ppu_recomp_000.cpp"])
+            self.assertEqual(manifest["spuImages"], ["spu_0000.elf"])
+            self.assertTrue(manifest["privateGuestCode"])
