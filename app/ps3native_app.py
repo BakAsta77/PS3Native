@@ -178,7 +178,22 @@ def gui() -> int:
     import tkinter as tk
     from tkinter import filedialog, font as tkfont
 
+    # Windows DPI awareness: without this Tkinter is bitmap-scaled by
+    # Windows at 125/150% display scaling and looks blurry.
+    try:
+        import ctypes
+        ctypes.windll.shcore.SetProcessDpiAwareness(2)  # per-monitor v1
+    except Exception:
+        try:
+            ctypes.windll.user32.SetProcessDPIAware()
+        except Exception:
+            pass
     root = tk.Tk()
+    try:
+        dpi = root.winfo_fpixels('1i')
+        root.tk.call('tk', 'scaling', max(1.0, dpi / 72.0))
+    except Exception:
+        pass
     root.title("PS3Native — PS3 games, native on iPhone")
     root.geometry("1180x760")
     root.minsize(980, 640)
