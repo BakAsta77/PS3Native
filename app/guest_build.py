@@ -75,7 +75,7 @@ def compile_guest(sources: list[Path], out_dylib: Path,
     out_dylib.parent.mkdir(parents=True, exist_ok=True)
     obj_dir = out_dylib.parent / "obj"
     obj_dir.mkdir(parents=True, exist_ok=True)
-    includes = [f"-I{d}" for d in (include_dirs or [])]
+    includes = [f"-I{APP_DIR / 'stubs' / 'include'}"] + [f"-I{d}" for d in (include_dirs or [])]
     objects: list[Path] = []
     for index, src in enumerate(sources):
         # Index prefix: lifted chunks in different dirs can share a stem;

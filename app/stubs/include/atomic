@@ -1,0 +1,16 @@
+// Minimal <atomic> for PS3Native guest builds on Windows/Linux LLVM,
+// which ships no libc++ headers. Guest code only needs memory fences;
+// real std::atomic<T> is intentionally not provided.
+#pragma once
+namespace std {
+enum memory_order {
+  memory_order_relaxed, memory_order_consume, memory_order_acquire,
+  memory_order_release, memory_order_acq_rel, memory_order_seq_cst
+};
+inline void atomic_thread_fence(memory_order order) noexcept {
+  __atomic_thread_fence(static_cast<int>(order));
+}
+inline void atomic_signal_fence(memory_order order) noexcept {
+  __atomic_signal_fence(static_cast<int>(order));
+}
+}  // namespace std

@@ -495,12 +495,22 @@ def gui() -> int:
         root.clipboard_append(log.get("1.0", "end"))
         status_lbl.configure(text="Log copied")
 
+    def export_log():
+        path = filedialog.asksaveasfilename(
+            title="Export log", defaultextension=".log",
+            initialfile="ps3native.log",
+            filetypes=[("Log", "*.log"), ("Text", "*.txt"), ("All", "*.*")])
+        if not path:
+            return
+        Path(path).write_text(log.get("1.0", "end"), encoding="utf-8")
+        status_lbl.configure(text=f"Log exported: {path}")
+
     def clear_log():
         log.configure(state="normal")
         log.delete("1.0", "end")
         log.configure(state="disabled")
 
-    for label, fn in [("Copy log", copy_log), ("Clear", clear_log)]:
+    for label, fn in [("Export log", export_log), ("Copy log", copy_log), ("Clear", clear_log)]:
         b = tk.Button(log_head, text=label, command=fn, relief="flat",
                       cursor="hand2", font=F(9, "bold"), bg=BG2, fg=MUTED,
                       activebackground=CARD_HOVER, activeforeground=TEXT,
