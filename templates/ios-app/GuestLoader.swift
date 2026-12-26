@@ -11,7 +11,16 @@ import Foundation
 /// which surfaces here as a dlopen error string, never a crash.
 ///
 /// Expected guest ABI (all optional except entry):
-/// - `ps3native_guest_entry` : () -> Int32, 0 = ok. Called on demand.
+/// - `ps3native_guest_entry` : () -> Int32. Async dispatch: 0 means
+///   "boot dispatched", NOT finished; nonzero = sync init failure.
+/// - `ps3native_guest_state` : () -> Int32 (0 idle, 1 running,
+///   2 exited), `ps3native_guest_flips` : () -> UInt32,
+///   `ps3native_guest_last_hle` : () -> UnsafePointer<CChar>?,
+///   `ps3native_guest_rc` : () -> Int32. Polled 1s after PLAY so
+///   status stays .running until the guest really exits (entry
+///   returning 0 used to drop to .entryRan, killing HUD/status,
+///   and guest death was invisible). Older guests without the
+///   state ABI fall back to .entryRan on entry return.
 /// - `ps3native_guest_name`  : () -> UnsafePointer<CChar>? (demo guests)
 /// - `ps3native_guest_add`   : (Int32, Int32) -> Int32 (demo guests)
 /// - `ps3native_guest_frame_*` : stage-3 present framebuffer
@@ -22,12 +31,20 @@ final class GuestLoader: ObservableObject {
         case missing(String)          // searched paths, for the UI
         case failed(String)           // dlerror / missing symbol text
         case loaded(name: String)
-        case entryRan(Int32)
-        case running
+        case entryRan(Int32)          // sync failure / legacy guest
+        case running                  // until guest state == exited
+        case exited(Int32)            // guest rc, via state ABI poll
     }
 
     @Published private(set) var status: Status = .notLoaded
     @Published private(set) var logLines: [String] = []
+    /// Boot diagnostics from the guest state ABI, refreshed by the
+    /// 1s poll while running (and once on exit). `bootStatusText`
+    /// is the ready-to-show line; the fields are for richer UI.
+    @Published private(set) var bootStatusText = ""
+    @Published private(set) var guestState: Int32 = 0  // 0/1/2 above
+    @Published private(set) var guestFlips: UInt32 = 0
+    @Published private(set) var guestLastHLE = ""
     /// Input/audio/save bridge to the guest (stage 3). Attached on
     /// dlopen; the touch HUD in ContentView drives it.
     let bridge = HostBridge()
@@ -44,11 +61,20 @@ final class GuestLoader: ObservableObject {
         @convention(c) () -> UnsafeRawPointer?
     private typealias FrameDimFn = @convention(c) () -> UInt32
     private typealias FrameCounterFn = @convention(c) () -> UInt64
+    private typealias GuestStateFn = @convention(c) () -> Int32
+    private typealias GuestFlipsFn = @convention(c) () -> UInt32
+    private typealias GuestLastHLEFn =
+        @convention(c) () -> UnsafePointer<CChar>?
     private var entryFn: EntryFn?
     private var framePixelsFn: FramePixelsFn?
     private var frameWidthFn: FrameDimFn?
     private var frameHeightFn: FrameDimFn?
     private var frameCounterFn: FrameCounterFn?
+    private var guestStateFn: GuestStateFn?
+    private var guestFlipsFn: GuestFlipsFn?
+    private var guestLastHLEFn: GuestLastHLEFn?
+    private var guestRcFn: GuestStateFn?
+    private var pollTimer: Timer?
 
     /// Latest published guest frame, or nil when the guest has no
     /// present backend / has not published yet. Pixels are BGRA8,
@@ -58,11 +84,15 @@ final class GuestLoader: ObservableObject {
         -> (pixels: UnsafeRawPointer, width: Int, height: Int,
             counter: UInt64)? {
         guard let framePixelsFn, let frameWidthFn,
-              let frameHeightFn, let frameCounterFn,
-              let pixels = framePixelsFn() else { return nil }
+              let frameHeightFn, let frameCounterFn else { return nil }
+        // Counter -> pixels -> counter: a publish mid-read must not
+        // pair the old front buffer with the new counter (renderer
+        // would upload black and never re-upload a static frame).
+        let counter = frameCounterFn()
+        guard let pixels = framePixelsFn(),
+              frameCounterFn() == counter else { return nil }
         let width = Int(frameWidthFn())
         let height = Int(frameHeightFn())
-        let counter = frameCounterFn()
         guard width > 0, height > 0, counter > 0 else { return nil }
         return (pixels, width, height, counter)
     }
@@ -74,7 +104,14 @@ final class GuestLoader: ObservableObject {
         case .failed(let why): return "Guest load failed: \(why)"
         case .loaded(let name): return "Guest loaded: \(name)"
         case .entryRan(let code): return "Guest entry returned \(code)"
-        case .running: return "Game running\u{2026}"
+        case .running:
+            return bootStatusText.isEmpty
+                ? "Game running\u{2026}"
+                : "Game running\u{2026} \u{2014} \(bootStatusText)"
+        case .exited(let code):
+            return bootStatusText.isEmpty
+                ? "Guest exited (rc \(code))"
+                : "Guest exited (rc \(code)) \u{2014} \(bootStatusText)"
         }
     }
 
@@ -148,6 +185,7 @@ final class GuestLoader: ObservableObject {
         bridge.log = { [weak self] line in self?.appendLog(line) }
         bridge.attach(handle: opened)
         attachFrameABI(handle: opened)
+        attachStateABI(handle: opened)
 
         status = .loaded(name: name)
         appendLog("guest loaded: \(name)")
@@ -173,8 +211,7 @@ final class GuestLoader: ObservableObject {
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             let code = fn()
             DispatchQueue.main.async {
-                self?.status = .entryRan(code)
-                self?.appendLog("ps3native_guest_entry returned \(code)")
+                self?.handleEntryReturn(code)
             }
         }
     }
@@ -189,8 +226,108 @@ final class GuestLoader: ObservableObject {
         appendLog("calling ps3native_guest_entry ...")
         PersistentLog.shared.redirectStandardStreams()
         let code = entryFn()
-        status = .entryRan(code)
-        appendLog("ps3native_guest_entry returned \(code)")
+        handleEntryReturn(code)
+    }
+
+    /// Entry return is async dispatch, not completion: 0 = booting.
+    /// With the state ABI, stay .running and poll 1s until exited;
+    /// only a sync failure (nonzero, state idle) or a legacy guest
+    /// without the ABI lands in .entryRan. Main thread only.
+    private func handleEntryReturn(_ code: Int32) {
+        guard let guestStateFn else {
+            status = .entryRan(code)
+            appendLog("ps3native_guest_entry returned \(code) "
+                      + "(no guest state ABI; legacy status)")
+            return
+        }
+        let state = guestStateFn()
+        if state == 2 {
+            finishExited(rc: guestRcFn?() ?? code)
+        } else if state == 1 || code == 0 {
+            status = .running
+            appendLog("ps3native_guest_entry returned \(code) "
+                      + "(async dispatch; guest running, polling state)")
+            startPolling()
+        } else {
+            status = .entryRan(code)
+            appendLog("ps3native_guest_entry returned \(code) "
+                      + "(sync init failure, guest idle)")
+        }
+    }
+
+    /// 1s state poll while running: publishes flips/lastHLE/state
+    /// for the UI and flips status to .exited(rc) on guest death.
+    /// Main thread only (Timer on the main run loop).
+    private func startPolling() {
+        stopPolling()
+        refreshBootStatus()
+        pollTimer = Timer.scheduledTimer(withTimeInterval: 1.0,
+                                         repeats: true) { [weak self] _ in
+            self?.pollGuestState()
+        }
+    }
+
+    private func stopPolling() {
+        pollTimer?.invalidate()
+        pollTimer = nil
+    }
+
+    private func pollGuestState() {
+        guard let guestStateFn else { stopPolling(); return }
+        let state = guestStateFn()
+        refreshBootStatus(state: state)
+        if state == 2 {
+            finishExited(rc: guestRcFn?() ?? 0)
+        } else if state == 1, status != .running {
+            status = .running
+        }
+    }
+
+    private func finishExited(rc: Int32) {
+        stopPolling()
+        refreshBootStatus(state: 2)
+        status = .exited(rc)
+        appendLog("guest exited rc=\(rc) flips=\(guestFlips) "
+                  + "lastHLE=\(guestLastHLE.isEmpty ? "-" : guestLastHLE)")
+    }
+
+    /// Read state/flips/lastHLE once and publish bootStatusText.
+    private func refreshBootStatus(state: Int32? = nil) {
+        let state = state ?? guestStateFn?() ?? 0
+        guestState = state
+        guestFlips = guestFlipsFn?() ?? 0
+        if let cString = guestLastHLEFn?() {
+            guestLastHLE = String(cString: cString)
+        } else {
+            guestLastHLE = ""
+        }
+        let stateText = state == 1 ? "running"
+            : state == 2 ? "exited" : "idle"
+        bootStatusText = "state \(stateText) \u{00B7} flips \(guestFlips)"
+            + " \u{00B7} last HLE "
+            + (guestLastHLE.isEmpty ? "-" : guestLastHLE)
+    }
+
+    /// Guest state ABI (entry shim): all four or none; an older
+    /// guest keeps the legacy .entryRan behaviour.
+    private func attachStateABI(handle: UnsafeMutableRawPointer) {
+        guestStateFn = nil
+        guestFlipsFn = nil
+        guestLastHLEFn = nil
+        guestRcFn = nil
+        guard let stateSym = dlsym(handle, "ps3native_guest_state"),
+              let flipsSym = dlsym(handle, "ps3native_guest_flips"),
+              let hleSym = dlsym(handle, "ps3native_guest_last_hle"),
+              let rcSym = dlsym(handle, "ps3native_guest_rc")
+        else {
+            appendLog("guest has no state ABI; entry return is final status")
+            return
+        }
+        guestStateFn = unsafeBitCast(stateSym, to: GuestStateFn.self)
+        guestFlipsFn = unsafeBitCast(flipsSym, to: GuestFlipsFn.self)
+        guestLastHLEFn = unsafeBitCast(hleSym, to: GuestLastHLEFn.self)
+        guestRcFn = unsafeBitCast(rcSym, to: GuestStateFn.self)
+        appendLog("guest state ABI attached (running/exited polling on)")
     }
 
     /// Stage-3 present frame ABI (app/guest_present.h). All four
@@ -218,6 +355,8 @@ final class GuestLoader: ObservableObject {
     }
 
     func unload() {
+        // Stop polling before dlclose: never call into unloaded code.
+        stopPolling()
         bridge.detach()
         if let handle {
             dlclose(handle)
@@ -228,6 +367,14 @@ final class GuestLoader: ObservableObject {
         frameWidthFn = nil
         frameHeightFn = nil
         frameCounterFn = nil
+        guestStateFn = nil
+        guestFlipsFn = nil
+        guestLastHLEFn = nil
+        guestRcFn = nil
+        bootStatusText = ""
+        guestState = 0
+        guestFlips = 0
+        guestLastHLE = ""
         hasGameScreen = false
         if status != .notLoaded {
             status = .notLoaded

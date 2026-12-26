@@ -19,7 +19,7 @@ import Foundation
 ///   "upscaling": "off" | "bilinear" | "fsr",
 ///   "fxaa": Bool,
 ///   "sharpnessCAS": Int 0...100,
-///   "anisotropicFiltering": 0 | 2 | 4 | 8 | 16   (0 = off),
+///   "anisotropicFiltering": 0 | 2 | 4 | 8 | 16   (0 = 1x, no AF),
 ///   "colorProfile": "standard" | "vivid" | "warm" | "cool",
 ///   "hdTextures": Bool
 /// }
@@ -69,11 +69,11 @@ enum InternalResolution: String, Codable, CaseIterable {
 
     var label: String {
         switch self {
-        case .p540: return "540p · 0.75×"
-        case .p720: return "720p · 1×"
-        case .p1080: return "1080p · 1.5×"
-        case .p1440: return "1440p · 2×"
-        case .p2160: return "2160p · 3×"
+        case .p540: return "540p (0.75x)"
+        case .p720: return "720p (1x)"
+        case .p1080: return "1080p (1.5x)"
+        case .p1440: return "1440p (2x)"
+        case .p2160: return "2160p (3x)"
         }
     }
 
@@ -110,7 +110,7 @@ enum ColorProfile: String, Codable, CaseIterable {
 
     var label: String {
         switch self {
-        case .standard: return "Standard"
+        case .standard: return "Original"
         case .vivid: return "Vivid"
         case .warm: return "Warm"
         case .cool: return "Cool"
@@ -124,14 +124,20 @@ struct LauncherSettings: Codable, Equatable {
     var upscaling: UpscalingMode = .off
     var fxaa: Bool = false
     /// Contrast Adaptive Sharpening strength, 0...100.
-    var sharpnessCAS: Int = 50
-    /// 0 = off, otherwise 2 / 4 / 8 / 16.
-    var anisotropicFiltering: Int = 4
+    var sharpnessCAS: Int = 0
+    /// 0 = 1x (no anisotropic filtering), otherwise 2 / 4 / 8 / 16.
+    var anisotropicFiltering: Int = 0
     var colorProfile: ColorProfile = .standard
     var hdTextures: Bool = false
 
     static let defaults = LauncherSettings()
     static let anisotropicOptions = [0, 2, 4, 8, 16]
+
+    /// Launcher label for an AF value: 0 reads "1x" (the reference
+    /// launcher never shows "Off" here), the rest "2x"..."16x".
+    static func anisotropicLabel(_ value: Int) -> String {
+        value == 0 ? "1x" : "\(value)x"
+    }
 
     /// One-line summary for the launcher log at PLAY time, so a device
     /// log always shows exactly which settings the guest was handed.
@@ -142,7 +148,7 @@ struct LauncherSettings: Codable, Equatable {
             "upscale=\(upscaling.rawValue)",
             "fxaa=\(fxaa ? "on" : "off")",
             "cas=\(sharpnessCAS)",
-            "af=\(anisotropicFiltering == 0 ? "off" : "\(anisotropicFiltering)×")",
+            "af=\(Self.anisotropicLabel(anisotropicFiltering))",
             "color=\(colorProfile.rawValue)",
             "hdTextures=\(hdTextures ? "on" : "off")",
         ].joined(separator: " ")
@@ -177,9 +183,9 @@ struct LauncherSettings: Codable, Equatable {
         upscaling = try c.decodeIfPresent(UpscalingMode.self, forKey: .upscaling) ?? .off
         fxaa = try c.decodeIfPresent(Bool.self, forKey: .fxaa) ?? false
         sharpnessCAS = min(100, max(0,
-            try c.decodeIfPresent(Int.self, forKey: .sharpnessCAS) ?? 50))
-        let af = try c.decodeIfPresent(Int.self, forKey: .anisotropicFiltering) ?? 4
-        anisotropicFiltering = Self.anisotropicOptions.contains(af) ? af : 4
+            try c.decodeIfPresent(Int.self, forKey: .sharpnessCAS) ?? 0))
+        let af = try c.decodeIfPresent(Int.self, forKey: .anisotropicFiltering) ?? 0
+        anisotropicFiltering = Self.anisotropicOptions.contains(af) ? af : 0
         colorProfile = try c.decodeIfPresent(ColorProfile.self, forKey: .colorProfile) ?? .standard
         hdTextures = try c.decodeIfPresent(Bool.self, forKey: .hdTextures) ?? false
     }

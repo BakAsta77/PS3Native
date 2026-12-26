@@ -57,11 +57,13 @@ class PersistentLogTests(unittest.TestCase):
                       CONTENT)
         self.assertNotIn('ShareLink(item: logLines.joined', CONTENT)
 
-    def test_all_shell_lines_persist_without_doubling(self):
+    def test_all_shell_lines_persist(self):
         self.assertIn("PersistentLog.shared.append(line)", GUEST)
         self.assertIn("PersistentLog.shared.append(line)", CONTENT)
-        # Guest lines mirrored into the UI must not be written twice.
-        self.assertIn("appendLog(line, persist: false)", CONTENT)
+        # The nxnative launcher has no on-screen log panel, so shell
+        # lines go straight to the file (appendLog helper) and guest
+        # lines are never mirrored/duplicated by the UI.
+        self.assertNotIn("appendLog(line, persist: false)", CONTENT)
         # Session header + launch line: file exists before PLAY.
         self.assertIn("PersistentLog.shared.startSession()", CONTENT)
 

@@ -2,11 +2,14 @@ import Metal
 import MetalKit
 import SwiftUI
 
-/// Stage-3 game screen: blits the guest's BGRA8 framebuffer
+/// Fullscreen game screen: blits the guest's BGRA8 framebuffer
 /// (app/guest_present.h, via GuestLoader.guestFrame()) into a Metal
-/// view, letterboxed to the guest aspect. The guest renders on the
-/// CPU today; a future Metal backend fills the same surface on the
-/// GPU and this view does not change.
+/// view that fills the whole screen edge to edge — no card, no
+/// padding, no header. The guest image is letterboxed to its own
+/// aspect inside the drawable (renderer viewport below), so the
+/// only black bars are aspect bars. The guest renders on the CPU
+/// today; a future Metal backend fills the same surface on the GPU
+/// and this view does not change.
 ///
 /// Upload path: one shared MTLTexture, replaceRegion only when the
 /// guest frame counter moves (1280x720x4 = 3.7 MB per published
@@ -17,39 +20,11 @@ struct GameScreenView: View {
     @ObservedObject var guest: GuestLoader
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            HStack(spacing: 8) {
-                Image(systemName: "display")
-                    .foregroundStyle(.white.opacity(0.85))
-                Text("Game screen")
-                    .font(.headline.weight(.bold))
-                    .foregroundStyle(.white)
-                Spacer()
-                Text(guest.hasGameScreen ? "guest framebuffer"
-                                         : "no guest frame yet")
-                    .font(.footnote)
-                    .foregroundStyle(.white.opacity(0.6))
-            }
-            GameMetalView(guest: guest)
-                .aspectRatio(16.0 / 9.0, contentMode: .fit)
-                .clipShape(RoundedRectangle(cornerRadius: 16,
-                                            style: .continuous))
-                .accessibilityLabel("Game screen")
-            Text("Software RSX present: clear colour + fixed-function "
-                 + "textured geometry, DXT decoded on CPU. "
-                 + "Guest shaders land with the Metal backend.")
-                .font(.footnote)
-                .foregroundStyle(.white.opacity(0.68))
-        }
-        .padding(20)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(Color(red: 0.075, green: 0.09, blue: 0.115),
-                    in: RoundedRectangle(cornerRadius: 20,
-                                         style: .continuous))
-        .overlay {
-            RoundedRectangle(cornerRadius: 20, style: .continuous)
-                .stroke(.white.opacity(0.09), lineWidth: 1)
-        }
+        GameMetalView(guest: guest)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .background(Color.black)
+            .ignoresSafeArea()
+            .accessibilityLabel("Game screen")
     }
 }
 
@@ -73,6 +48,7 @@ private struct GameMetalView: UIViewRepresentable {
         view.enableSetNeedsDisplay = false
         view.isPaused = false
         view.backgroundColor = .black
+        view.isOpaque = true
         context.coordinator.configure(device: view.device)
         return view
     }
@@ -129,7 +105,7 @@ private struct GameMetalView: UIViewRepresentable {
                     VertexOut in [[stage_in]],
                     texture2d<float> frame [[texture(0)]],
                     sampler frameSampler [[sampler(0)]]) {
-                return frame.sample(frameSampler, in.uv);
+                return float4(frame.sample(frameSampler, in.uv).rgb, 1.0);
             }
             """
 

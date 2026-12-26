@@ -1,56 +1,37 @@
-import GameController
 import SwiftUI
 import UIKit
 
-@_silgen_name("psnative_synthetic_proof_status")
-private func psnativeSyntheticProofStatus() -> Int32
-
+/// nxnative-style launcher: black, landscape. Left column is the
+/// game (icon, name, version, Play pill, data instruction, control
+/// toggle, log/reset actions); right column is the "Game & Graphics"
+/// grouped list wired to the persisted SettingsStore. PLAY swaps the
+/// whole screen for the fullscreen game view — the launcher is
+/// hidden, not shrunk into a card. Portrait (rotation refused or
+/// iPad split view) falls back to the same two columns stacked in
+/// one scroll view.
 struct ContentView: View {
-    @StateObject private var audio = AudioProof()
     @StateObject private var guest = GuestLoader()
     @StateObject private var settingsStore = SettingsStore()
     @StateObject private var gameInfo = GameInfoLoader()
-    @State private var showingSettings = false
-    @State private var proofStatus: Int32?
-    @State private var controllerName = "No controller detected"
-    @State private var pressedButton = "None"
-    @State private var logLines: [String] = ["PS3Native Phase 0 shell launched"]
+    @State private var showingGame = false
+    @State private var confirmingReset = false
     @State private var didLogLaunch = false
+    @Environment(\.scenePhase) private var scenePhase
 
-    private let background = Color(red: 0.035, green: 0.045, blue: 0.06)
-    private let panel = Color(red: 0.075, green: 0.09, blue: 0.115)
-    private let accent = Color(red: 0.88, green: 0.06, blue: 0.16)
-    private let amber = Color(red: 0.98, green: 0.72, blue: 0.18)
+    /// Grouped-list row fill (#1c1c1e) and secondary value grey,
+    /// matching the reference launcher.
+    private let rowBackground = Color(
+        red: 28.0 / 255.0, green: 28.0 / 255.0, blue: 30.0 / 255.0)
+    private let valueGrey = Color(
+        red: 142.0 / 255.0, green: 142.0 / 255.0, blue: 147.0 / 255.0)
 
     var body: some View {
         ZStack {
-            background.ignoresSafeArea()
-
-            ScrollView {
-                VStack(alignment: .leading, spacing: 20) {
-                    header
-                    playPanel
-                    if guest.hasGameScreen {
-                        GameScreenView(guest: guest)
-                    }
-                    logPanel
-                    // Secondary/dev diagnostics below the fold.
-                    proofPanel
-                    metalPanel
-                    inputPanel
-                    devicePanel
-                }
-                .frame(maxWidth: 920)
-                .padding(.horizontal, 20)
-                .padding(.vertical, 24)
-                .frame(maxWidth: .infinity)
-            }
-            // Above the launcher scroll view so touches land on
-            // the pad, not the panels underneath.
-            if guest.status == .running,
-               settingsStore.settings.controlMode == .touch {
-                TouchHUDView(bridge: guest.bridge)
-                    .ignoresSafeArea()
+            Color.black.ignoresSafeArea()
+            if showingGame {
+                gameView
+            } else {
+                launcherView
             }
         }
         .preferredColorScheme(.dark)
@@ -61,251 +42,440 @@ struct ContentView: View {
                 // log from a previous/crashed session to .old) so
                 // the file exists in Files even before PLAY.
                 PersistentLog.shared.startSession()
-                PersistentLog.shared.append(
-                    "PS3Native Phase 0 shell launched")
+                appendLog("PS3Native launcher opened")
             }
-            refreshController()
+            requestLandscape()
             gameInfo.refresh()
         }
-        .sheet(isPresented: $showingSettings) {
-            SettingsView(store: settingsStore)
+        .onChange(of: showingGame) { _, _ in
+            // Both directions want landscape: fullscreen game, and
+            // the two-column launcher it returns to.
+            requestLandscape()
+        }
+        .onChange(of: scenePhase) { _, phase in
+            // Pick up game data copied in via Files while we were
+            // backgrounded; no manual rescan button needed.
+            if phase == .active {
+                gameInfo.refresh()
+            }
+        }
+        .confirmationDialog(
+            "Reset settings?",
+            isPresented: $confirmingReset,
+            titleVisibility: .visible
+        ) {
+            Button("Reset Settings", role: .destructive) {
+                settingsStore.reset()
+                appendLog("Settings reset to defaults")
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("Back to defaults: 720p (1x), Touch control, "
+                 + "sharpness 0%, anisotropic filtering 1x, "
+                 + "Original colors. Game files and saves are "
+                 + "not touched.")
         }
     }
 
-    private var header: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Text("PHASE 0 FOUNDATION")
-                .font(.caption.weight(.bold))
-                .tracking(2.4)
-                .foregroundStyle(amber)
+    // MARK: - Launcher layout
 
-            Text("PS3NATIVE")
-                .font(.system(size: 54, weight: .black, design: .rounded))
-                .italic()
+    private var launcherView: some View {
+        GeometryReader { geo in
+            if geo.size.width > geo.size.height {
+                // Landscape: game left, settings right, each column
+                // scrolls on its own if the phone is short.
+                HStack(alignment: .top, spacing: 28) {
+                    ScrollView(showsIndicators: false) {
+                        leftColumn
+                    }
+                    .frame(width: min(340, max(260, geo.size.width * 0.36)))
+                    ScrollView(showsIndicators: false) {
+                        rightColumn
+                    }
+                    .frame(maxWidth: .infinity)
+                }
+                .padding(.horizontal, 24)
+                .padding(.vertical, 16)
+            } else {
+                // Portrait fallback: same columns, stacked.
+                ScrollView {
+                    VStack(spacing: 28) {
+                        leftColumn
+                        rightColumn
+                    }
+                    .padding(.horizontal, 20)
+                    .padding(.vertical, 24)
+                }
+            }
+        }
+    }
+
+    // MARK: Left column — the game
+
+    private var leftColumn: some View {
+        VStack(alignment: .center, spacing: 12) {
+            gameIconButton
+            Text(gameInfo.info.displayTitle)
+                .font(.title2.weight(.semibold))
+                .foregroundStyle(.white)
+                .multilineTextAlignment(.center)
+                .lineLimit(2)
+            Text(gameInfo.info.versionText)
+                .font(.subheadline)
+                .foregroundStyle(valueGrey)
+
+            playButton
+                .padding(.top, 4)
+
+            Text("Copy game data to Files \u{2192} On My iPhone "
+                 + "\u{2192} PS3Native \u{2192} game/PS3_GAME")
+                .font(.footnote)
+                .foregroundStyle(valueGrey)
+                .multilineTextAlignment(.center)
+                .frame(maxWidth: 320)
+
+            controlToggleButton
+            logActionRow
+
+            if guest.status != .running, guest.status != .notLoaded {
+                // Load failure / guest exit stays visible here; the
+                // running case is covered by the in-game overlay.
+                Text(guest.statusText)
+                    .font(.footnote)
+                    .foregroundStyle(valueGrey)
+                    .multilineTextAlignment(.center)
+                    .frame(maxWidth: 320)
+            }
+        }
+        .frame(maxWidth: .infinity)
+        .padding(.vertical, 8)
+    }
+
+    private var gameIconButton: some View {
+        Button {
+            gameInfo.refresh()
+        } label: {
+            Group {
+                if let icon = gameInfo.info.icon {
+                    Image(uiImage: icon)
+                        .resizable()
+                        .aspectRatio(contentMode: .fill)
+                } else {
+                    ZStack {
+                        rowBackground
+                        Image(systemName: "gamecontroller.fill")
+                            .font(.largeTitle)
+                            .foregroundStyle(valueGrey)
+                    }
+                }
+            }
+            .frame(width: 112, height: 112)
+            .clipShape(RoundedRectangle(cornerRadius: 24,
+                                        style: .continuous))
+            .overlay {
+                RoundedRectangle(cornerRadius: 24, style: .continuous)
+                    .stroke(.white.opacity(0.12), lineWidth: 1)
+            }
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(gameInfo.info.icon == nil
+            ? "No game icon found. Double tap to rescan game data"
+            : "Game icon. Double tap to rescan game data")
+    }
+
+    private var playButton: some View {
+        Button(action: play) {
+            Label(guest.status == .running ? "Resume" : "Play",
+                  systemImage: "play.fill")
+                .font(.headline.weight(.bold))
+                .foregroundStyle(.black)
+                .frame(width: 220)
+                .frame(minHeight: 52)
+                .background(Color.white, in: Capsule())
+                .contentShape(Capsule())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(guest.status == .running
+            ? "Resume game" : "Play game")
+    }
+
+    private var controlToggleButton: some View {
+        Button {
+            settingsStore.settings.controlMode =
+                settingsStore.settings.controlMode == .touch
+                ? .controller : .touch
+        } label: {
+            HStack(spacing: 6) {
+                Text("Control: \(settingsStore.settings.controlMode.label)")
+                    .font(.subheadline.weight(.medium))
+                    .foregroundStyle(.white)
+                Image(systemName: "chevron.up.chevron.down")
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(valueGrey)
+            }
+            .padding(.horizontal, 18)
+            .frame(minHeight: 44)
+            .background(rowBackground, in: Capsule())
+            .contentShape(Capsule())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(
+            "Control: \(settingsStore.settings.controlMode.label)")
+        .accessibilityHint("Double tap to switch control mode")
+    }
+
+    private var logActionRow: some View {
+        HStack(spacing: 22) {
+            // Share the persistent file itself (shell + guest
+            // output, survives crashes), not a UI copy.
+            ShareLink(item: PersistentLog.shared.logURL) {
+                Text("Share Log")
+                    .frame(minHeight: 44)
+                    .contentShape(Rectangle())
+            }
+            Button {
+                PersistentLog.shared.clear()
+                appendLog("Log cleared")
+            } label: {
+                Text("Clear Log")
+                    .frame(minHeight: 44)
+                    .contentShape(Rectangle())
+            }
+            Button {
+                confirmingReset = true
+            } label: {
+                Text("Reset")
+                    .frame(minHeight: 44)
+                    .contentShape(Rectangle())
+            }
+        }
+        .font(.subheadline.weight(.medium))
+        .foregroundStyle(.white)
+        .buttonStyle(.plain)
+    }
+
+    // MARK: Right column — Game & Graphics
+
+    private var rightColumn: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("Game & Graphics")
+                .font(.headline.weight(.semibold))
                 .foregroundStyle(.white)
 
-            Text("One shared PS3 engine. A library that grows game by game.")
-                .font(.title3.weight(.medium))
-                .foregroundStyle(.white.opacity(0.78))
-
-            HStack(spacing: 8) {
-                statusPill("NO JIT", systemImage: "bolt.slash.fill")
-                statusPill("ARM64", systemImage: "cpu")
-                statusPill("METAL", systemImage: "triangle.fill")
+            VStack(spacing: 0) {
+                pickerRow(
+                    title: "Internal Resolution",
+                    selection: $settingsStore.settings.internalResolution,
+                    options: InternalResolution.allCases) { $0.label }
+                separator
+                pickerRow(
+                    title: "Upscaling",
+                    selection: $settingsStore.settings.upscaling,
+                    options: UpscalingMode.allCases) { $0.label }
+                separator
+                toggleRow(
+                    title: "Anti-Aliasing (FXAA)",
+                    isOn: $settingsStore.settings.fxaa)
+                separator
+                sharpnessRow
+                separator
+                pickerRow(
+                    title: "Anisotropic Filtering",
+                    selection: $settingsStore.settings.anisotropicFiltering,
+                    options: LauncherSettings.anisotropicOptions) {
+                        LauncherSettings.anisotropicLabel($0)
+                    }
+                separator
+                pickerRow(
+                    title: "Color Profile",
+                    selection: $settingsStore.settings.colorProfile,
+                    options: ColorProfile.allCases) { $0.label }
+                separator
+                toggleRow(
+                    title: "HD Textures",
+                    isOn: $settingsStore.settings.hdTextures)
             }
-            .padding(.top, 4)
-        }
-        .accessibilityElement(children: .combine)
-    }
+            .background(rowBackground,
+                        in: RoundedRectangle(cornerRadius: 12,
+                                             style: .continuous))
+            .clipShape(RoundedRectangle(cornerRadius: 12,
+                                        style: .continuous))
 
-    private var proofPanel: some View {
-        panelView(title: "Synthetic Cell proof", systemImage: "memorychip") {
-            Text("Runs native PPU-style arithmetic, a 16 KB SPU local-store DMA copy, mailbox transfer, and big-endian guest-memory checks.")
-                .foregroundStyle(.white.opacity(0.76))
-
-            HStack(spacing: 12) {
-                Button(action: runProof) {
-                    Label("RUN PROOF", systemImage: "play.fill")
-                        .font(.headline.weight(.black))
-                        .frame(maxWidth: .infinity, minHeight: 52)
-                }
-                .buttonStyle(.borderedProminent)
-                .tint(accent)
-
-                Button(action: audio.playTone) {
-                    Label(audio.isPlaying ? "PLAYING" : "AUDIO", systemImage: "speaker.wave.2.fill")
-                        .font(.headline.weight(.bold))
-                        .frame(maxWidth: .infinity, minHeight: 52)
-                }
-                .buttonStyle(.bordered)
-                .tint(.white)
-            }
-
-            if let proofStatus {
-                Label(
-                    proofStatus == 0 ? "Synthetic PPU/SPU proof passed" : "Proof failed with status \(proofStatus)",
-                    systemImage: proofStatus == 0 ? "checkmark.circle.fill" : "xmark.octagon.fill"
-                )
-                .font(.headline)
-                .foregroundStyle(proofStatus == 0 ? .green : .red)
-            }
-
-            if let error = audio.lastError {
-                Text("Audio error: \(error)")
-                    .font(.footnote)
+            if let error = settingsStore.configWriteError {
+                Label("Could not write settings file: \(error)",
+                      systemImage: "exclamationmark.triangle.fill")
+                    .font(.footnote.weight(.semibold))
                     .foregroundStyle(.red)
             }
         }
-    }
-
-    /// Cinematic hero: the game's own ICON0/PIC1 art + PARAM.SFO
-    /// title from the data folder (generic fallback, no game name
-    /// hardcoded), one huge PLAY, control-mode selector, Settings.
-    private var playPanel: some View {
-        VStack(alignment: .leading, spacing: 16) {
-            gameIdentity
-
-            Button(action: play) {
-                Label("PLAY", systemImage: "play.fill")
-                    .font(.system(size: 34, weight: .black, design: .rounded))
-                    .frame(maxWidth: .infinity, minHeight: 84)
-            }
-            .buttonStyle(.borderedProminent)
-            .tint(accent)
-            .accessibilityLabel("Play game")
-
-            ViewThatFits(in: .horizontal) {
-                HStack(spacing: 12) { controlRow }
-                VStack(spacing: 12) { controlRow }
-            }
-
-            if settingsStore.settings.controlMode == .controller,
-               controllerName == "No controller detected" {
-                Label("No controller detected — pair one, or switch back to Touch.",
-                      systemImage: "exclamationmark.triangle.fill")
-                    .font(.footnote.weight(.semibold))
-                    .foregroundStyle(amber)
-            }
-
-            Text(guest.statusText)
-                .font(.headline)
-                .foregroundStyle(.white.opacity(0.85))
-            if !gameInfo.info.hasGameData {
-                Text("Game files: Files \u{2192} On My iPhone \u{2192} PS3Native \u{2192} game/PS3_GAME (data/ or PS3_GAME at root also work).")
-                    .font(.footnote)
-                    .foregroundStyle(.white.opacity(0.68))
-            }
-        }
-        .padding(20)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background { heroBackdrop }
-        .glassPanel(cornerRadius: 28)
-        .clipShape(RoundedRectangle(cornerRadius: 28, style: .continuous))
+        .padding(.vertical, 8)
     }
 
-    private var heroBackdrop: some View {
-        ZStack {
-            panel
-            if let hero = gameInfo.info.heroImage {
-                Image(uiImage: hero)
-                    .resizable()
-                    .aspectRatio(contentMode: .fill)
-                // Scrim keeps PLAY/labels legible over bright art.
-                LinearGradient(
-                    colors: [.black.opacity(0.45), .black.opacity(0.78)],
-                    startPoint: .top, endPoint: .bottom)
-            } else {
-                RadialGradient(
-                    colors: [accent.opacity(0.32), .clear],
-                    center: .topTrailing, startRadius: 20, endRadius: 460)
-            }
-        }
+    private var separator: some View {
+        Rectangle()
+            .fill(Color.white.opacity(0.12))
+            .frame(height: 1)
+            .padding(.leading, 16)
     }
 
-    private var gameIdentity: some View {
-        ViewThatFits(in: .horizontal) {
-            HStack(alignment: .center, spacing: 16) {
-                gameIcon
-                gameTitleBlock
-                Spacer(minLength: 0)
-                rescanButton
-            }
-            VStack(alignment: .leading, spacing: 12) {
-                HStack(spacing: 16) {
-                    gameIcon
-                    Spacer(minLength: 0)
-                    rescanButton
-                }
-                gameTitleBlock
-            }
-        }
-    }
-
-    private var gameTitleBlock: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            Text(gameInfo.info.displayTitle)
-                .font(.system(size: 30, weight: .black, design: .rounded))
-                .italic()
+    private func rowChrome<Trailing: View>(
+        title: String,
+        @ViewBuilder trailing: () -> Trailing
+    ) -> some View {
+        HStack(spacing: 8) {
+            Text(title)
+                .font(.body)
                 .foregroundStyle(.white)
-                .lineLimit(2)
-                .minimumScaleFactor(0.7)
-            HStack(spacing: 8) {
-                if let titleID = gameInfo.info.titleID {
-                    statusPill(titleID, systemImage: "number")
-                }
-                if let source = gameInfo.info.sourceDescription {
-                    statusPill(source, systemImage: "folder.fill")
-                }
-            }
+                .lineLimit(1)
+                .minimumScaleFactor(0.85)
+            Spacer(minLength: 8)
+            trailing()
         }
+        .padding(.horizontal, 16)
+        .frame(minHeight: 52)
+        .contentShape(Rectangle())
     }
 
-    private var rescanButton: some View {
-        Button {
-            gameInfo.refresh()
-            appendLog(gameInfo.info.hasGameData
-                ? "Game data: \(gameInfo.info.displayTitle)"
-                : "Game data: none found in game/, data/ or PS3_GAME")
+    /// Value + up/down chevron; tapping opens a checkmarked menu.
+    /// Every change persists instantly via the store's didSet.
+    private func pickerRow<Value: Hashable>(
+        title: String,
+        selection: Binding<Value>,
+        options: [Value],
+        label: @escaping (Value) -> String
+    ) -> some View {
+        Menu {
+            Picker(title, selection: selection) {
+                ForEach(options, id: \.self) { option in
+                    Text(label(option)).tag(option)
+                }
+            }
         } label: {
-            Image(systemName: "arrow.clockwise")
-                .font(.headline.weight(.bold))
-                .frame(width: 44, height: 44)
+            rowChrome(title: title) {
+                Text(label(selection.wrappedValue))
+                    .font(.body)
+                    .foregroundStyle(valueGrey)
+                Image(systemName: "chevron.up.chevron.down")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(valueGrey)
+            }
         }
-        .buttonStyle(.bordered)
-        .tint(.white)
-        .accessibilityLabel("Rescan game data folder")
+        .buttonStyle(.plain)
+        .accessibilityLabel(title)
+        .accessibilityValue(label(selection.wrappedValue))
     }
 
-    @ViewBuilder
-    private var gameIcon: some View {
-        if let icon = gameInfo.info.icon {
-            Image(uiImage: icon)
-                .resizable()
-                .aspectRatio(contentMode: .fill)
-                .frame(width: 128, height: 72)
-                .clipShape(RoundedRectangle(cornerRadius: 12,
-                                            style: .continuous))
-                .overlay {
-                    RoundedRectangle(cornerRadius: 12, style: .continuous)
-                        .stroke(LauncherTheme.rimGradient, lineWidth: 1)
+    private func toggleRow(
+        title: String, isOn: Binding<Bool>
+    ) -> some View {
+        // labelsHidden hides the duplicate visual label only; the
+        // Toggle keeps `title` as its VoiceOver label + switch trait.
+        rowChrome(title: title) {
+            Toggle(title, isOn: isOn)
+                .labelsHidden()
+                .tint(.green)
+        }
+    }
+
+    private var sharpnessRow: some View {
+        rowChrome(title: "Sharpness (CAS)") {
+            Slider(
+                value: Binding(
+                    get: { Double(settingsStore.settings.sharpnessCAS) },
+                    set: {
+                        settingsStore.settings.sharpnessCAS =
+                            Int($0.rounded())
+                    }),
+                in: 0...100, step: 1)
+                .tint(.white)
+                .frame(minWidth: 90, maxWidth: 150)
+                .accessibilityLabel("Sharpness (CAS)")
+                .accessibilityValue(
+                    "\(settingsStore.settings.sharpnessCAS) percent")
+            Text("\(settingsStore.settings.sharpnessCAS)%")
+                .font(.body.monospacedDigit())
+                .foregroundStyle(valueGrey)
+                .frame(width: 48, alignment: .trailing)
+        }
+    }
+
+    // MARK: - Fullscreen game
+
+    private var gameView: some View {
+        ZStack {
+            // True fullscreen: fills the screen edge to edge, the
+            // launcher is gone (branch swap above), no card/padding.
+            GameScreenView(guest: guest)
+                .ignoresSafeArea()
+
+            if guest.status == .running,
+               settingsStore.settings.controlMode == .touch {
+                TouchHUDView(bridge: guest.bridge)
+                    .ignoresSafeArea()
+            }
+
+            // Exit/settings, top corner, above the HUD. Returning
+            // to the launcher does NOT stop the guest: it keeps
+            // running and Play becomes Resume.
+            VStack {
+                HStack {
+                    Spacer()
+                    Button {
+                        showingGame = false
+                        if guest.status == .running {
+                            appendLog("Returned to launcher; "
+                                      + "guest keeps running")
+                        }
+                    } label: {
+                        Image(systemName: "gearshape.fill")
+                            .font(.system(size: 18, weight: .semibold))
+                            .foregroundStyle(.white)
+                            .frame(width: 44, height: 44)
+                            .background(Color.black.opacity(0.5),
+                                        in: Circle())
+                            .contentShape(Circle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(
+                        "Back to launcher, game keeps running")
                 }
-                .accessibilityLabel("Game icon")
-        } else {
-            ZStack {
-                RoundedRectangle(cornerRadius: 12, style: .continuous)
-                    .fill(Color.white.opacity(0.08))
-                Image(systemName: "gamecontroller.fill")
-                    .font(.largeTitle)
-                    .foregroundStyle(.white.opacity(0.55))
+                Spacer()
             }
-            .frame(width: 128, height: 72)
-            .overlay {
-                RoundedRectangle(cornerRadius: 12, style: .continuous)
-                    .stroke(LauncherTheme.rimGradient, lineWidth: 1)
+            .padding(.top, 10)
+            .padding(.trailing, 12)
+
+            // Small boot-status pill, bottom centre, clear of the
+            // sticks. GuestLoader publishes bootStatusText while
+            // the guest boots/runs.
+            if !guest.bootStatusText.isEmpty {
+                VStack {
+                    Spacer()
+                    Text(guest.bootStatusText)
+                        .font(.footnote.weight(.semibold))
+                        .foregroundStyle(.white)
+                        .lineLimit(1)
+                        .padding(.horizontal, 12)
+                        .frame(minHeight: 28)
+                        .background(Color.black.opacity(0.55),
+                                    in: Capsule())
+                        .padding(.bottom, 14)
+                }
+                .allowsHitTesting(false)
             }
-            .accessibilityLabel("No game icon found")
         }
     }
 
-    @ViewBuilder
-    private var controlRow: some View {
-            GlassSegmented(
-                options: ControlMode.allCases,
-                selection: $settingsStore.settings.controlMode) { $0.label }
-            Button {
-                showingSettings = true
-            } label: {
-                Label("Settings", systemImage: "gearshape.fill")
-                    .font(.headline.weight(.bold))
-                    .padding(.horizontal, 16)
-                    .frame(minHeight: 52)
-            }
-            .buttonStyle(.bordered)
-            .tint(.white)
-            .accessibilityLabel("Open settings")
-    }
+    // MARK: - Actions
 
     private func play() {
+        requestLandscape()
+        if guest.status == .running {
+            // Already booted: Resume only re-enters fullscreen,
+            // never calls the guest entry a second time.
+            showingGame = true
+            return
+        }
         // Config file must be current before the guest entry reads it.
         settingsStore.persist()
         appendLog("Settings: \(settingsStore.settings.summary)")
@@ -313,192 +483,40 @@ struct ContentView: View {
             appendLog("Settings file write failed: \(error)")
         }
         guest.play()
-        syncGuestLog()
-    }
-
-    private func syncGuestLog() {
-        // Guest lines were already persisted by GuestLoader; mirror
-        // into the UI only, or the file would get every line twice.
-        for line in guest.logLines.suffix(4) where logLines.last != line {
-            appendLog(line, persist: false)
+        // Load failure stays on the launcher with the error shown;
+        // only a running guest takes over the screen.
+        if guest.status == .running {
+            showingGame = true
         }
     }
 
-    private var metalPanel: some View {
-        panelView(title: "Metal proof", systemImage: "display") {
-            MetalProofView()
-                .frame(height: 260)
-                .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
-                .accessibilityLabel("Animated Metal triangle proof")
-
-            Text("If the triangle is smooth, the iOS Metal surface and frame loop are alive.")
-                .font(.footnote)
-                .foregroundStyle(.white.opacity(0.68))
+    /// Ask for landscape on open / PLAY / return. iOS 16+ geometry
+    /// update; older systems get the legacy orientation poke. If
+    /// the system refuses (rotation lock, split view), the portrait
+    /// stacked layout above is the fallback — never a broken screen.
+    private func requestLandscape() {
+        guard let scene = UIApplication.shared.connectedScenes
+            .compactMap({ $0 as? UIWindowScene }).first else {
+            return
         }
-    }
-
-    private var inputPanel: some View {
-        panelView(title: "Input proof", systemImage: "gamecontroller.fill") {
-            HStack {
-                Label(controllerName, systemImage: "gamecontroller")
-                    .foregroundStyle(.white.opacity(0.82))
-                Spacer()
-                Button("Refresh", action: refreshController)
-                    .frame(minHeight: 44)
+        if #available(iOS 16.0, *) {
+            scene.requestGeometryUpdate(
+                .iOS(interfaceOrientations: .landscape)) { error in
+                PersistentLog.shared.append(
+                    "Landscape request failed: "
+                    + error.localizedDescription)
             }
-
-            HStack(spacing: 12) {
-                touchButton("△", name: "Triangle")
-                touchButton("○", name: "Circle")
-                touchButton("×", name: "Cross")
-                touchButton("□", name: "Square")
-            }
-
-            Text("Last touch button: \(pressedButton)")
-                .font(.footnote.monospaced())
-                .foregroundStyle(.white.opacity(0.68))
+            scene.keyWindow?.rootViewController?
+                .setNeedsUpdateOfSupportedInterfaceOrientations()
+        } else {
+            UIDevice.current.setValue(
+                UIInterfaceOrientation.landscapeRight.rawValue,
+                forKey: "orientation")
+            UIViewController.attemptRotationToDeviceOrientation()
         }
     }
 
-    private var devicePanel: some View {
-        panelView(title: "Device", systemImage: "iphone") {
-            infoRow("Physical memory", value: ByteCountFormatter.string(
-                fromByteCount: Int64(ProcessInfo.processInfo.physicalMemory),
-                countStyle: .memory
-            ))
-            infoRow("Thermal state", value: thermalStateName)
-            infoRow("Engine ABI", value: "1")
-            infoRow("Game profiles", value: "0 supported yet")
-        }
-    }
-
-    private var logPanel: some View {
-        panelView(title: "Foundation log", systemImage: "doc.text") {
-            Text(logLines.joined(separator: "\n"))
-                .font(.footnote.monospaced())
-                .foregroundStyle(.white.opacity(0.76))
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .textSelection(.enabled)
-
-            HStack(spacing: 12) {
-                // Share the persistent file itself (shell + guest
-                // output, survives crashes), not just the UI tail.
-                ShareLink(item: PersistentLog.shared.logURL) {
-                    Label("Share Log", systemImage: "square.and.arrow.up")
-                        .font(.headline.weight(.bold))
-                        .frame(maxWidth: .infinity, minHeight: 44)
-                }
-                .buttonStyle(.bordered)
-                .tint(.white)
-
-                Button(role: .destructive) {
-                    PersistentLog.shared.clear()
-                    logLines = []
-                    appendLog("Log cleared")
-                } label: {
-                    Label("Clear Log", systemImage: "trash")
-                        .font(.headline.weight(.bold))
-                        .frame(maxWidth: .infinity, minHeight: 44)
-                }
-                .buttonStyle(.bordered)
-                .tint(.red)
-            }
-        }
-    }
-
-    private func panelView<Content: View>(
-        title: String,
-        systemImage: String,
-        @ViewBuilder content: () -> Content
-    ) -> some View {
-        VStack(alignment: .leading, spacing: 16) {
-            Label(title, systemImage: systemImage)
-                .font(.headline.weight(.bold))
-                .foregroundStyle(.white)
-            content()
-        }
-        .padding(20)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(panel, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
-        .overlay {
-            RoundedRectangle(cornerRadius: 20, style: .continuous)
-                .stroke(.white.opacity(0.09), lineWidth: 1)
-        }
-    }
-
-    private func statusPill(_ title: String, systemImage: String) -> some View {
-        Label(title, systemImage: systemImage)
-            .font(.caption.weight(.bold))
-            .padding(.horizontal, 12)
-            .frame(minHeight: 44)
-            .background(.white.opacity(0.09), in: Capsule())
-            .foregroundStyle(.white)
-    }
-
-    private func touchButton(_ symbol: String, name: String) -> some View {
-        Text(symbol)
-            .font(.title2.weight(.bold))
-            .foregroundStyle(pressedButton == name ? .black : .white)
-            .frame(maxWidth: .infinity, minHeight: 64)
-            .background(
-                pressedButton == name ? amber : Color.white.opacity(0.09),
-                in: RoundedRectangle(cornerRadius: 16, style: .continuous)
-            )
-            .contentShape(Rectangle())
-            .gesture(
-                DragGesture(minimumDistance: 0)
-                    .onChanged { _ in
-                        if pressedButton != name {
-                            pressedButton = name
-                            UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                            appendLog("Touch button pressed: \(name)")
-                        }
-                    }
-                    .onEnded { _ in
-                        if pressedButton == name { pressedButton = "None" }
-                    }
-            )
-            .accessibilityLabel("\(name) touch button")
-    }
-
-    private func infoRow(_ title: String, value: String) -> some View {
-        HStack {
-            Text(title).foregroundStyle(.white.opacity(0.68))
-            Spacer()
-            Text(value).fontWeight(.semibold).foregroundStyle(.white)
-        }
-        .frame(minHeight: 32)
-    }
-
-    private var thermalStateName: String {
-        switch ProcessInfo.processInfo.thermalState {
-        case .nominal: return "Nominal"
-        case .fair: return "Fair"
-        case .serious: return "Serious"
-        case .critical: return "Critical"
-        @unknown default: return "Unknown"
-        }
-    }
-
-    private func runProof() {
-        let status = psnativeSyntheticProofStatus()
-        proofStatus = status
-        appendLog("Synthetic proof status: \(status)")
-        UINotificationFeedbackGenerator().notificationOccurred(status == 0 ? .success : .error)
-    }
-
-    private func refreshController() {
-        controllerName = GCController.controllers().first?.vendorName ?? "No controller detected"
-        appendLog("Controller check: \(controllerName)")
-    }
-
-    private func appendLog(_ line: String, persist: Bool = true) {
-        if persist {
-            PersistentLog.shared.append(line)
-        }
-        logLines.append(line)
-        if logLines.count > 40 {
-            logLines.removeFirst(logLines.count - 40)
-        }
+    private func appendLog(_ line: String) {
+        PersistentLog.shared.append(line)
     }
 }

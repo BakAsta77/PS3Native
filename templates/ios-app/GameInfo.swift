@@ -9,25 +9,34 @@ import UIKit
 ///   Documents/game/PS3_GAME, Documents/data/PS3_GAME,
 ///   Documents/PS3_GAME, Documents/game, Documents/data, Documents
 /// Title comes from PARAM.SFO `TITLE` (localized `TITLE_xx` fallback),
-/// title ID from `TITLE_ID`. Anything missing degrades to a generic
-/// placeholder; a malformed PARAM.SFO yields nil fields, never a crash.
+/// title ID from `TITLE_ID`, version from `APP_VER`. Anything missing
+/// degrades to a generic placeholder; a malformed PARAM.SFO yields
+/// nil fields, never a crash.
 struct GameInfo: Equatable {
     var title: String?
     var titleID: String?
+    /// PARAM.SFO `APP_VER`, shown verbatim (e.g. "01.00").
+    var version: String?
     var icon: UIImage?
     var heroImage: UIImage?
     /// Human-readable folder the data was found in, for the UI/log.
     var sourceDescription: String?
 
     static let empty = GameInfo(
-        title: nil, titleID: nil, icon: nil, heroImage: nil,
-        sourceDescription: nil)
+        title: nil, titleID: nil, version: nil, icon: nil,
+        heroImage: nil, sourceDescription: nil)
 
     var displayTitle: String { title ?? "PS3 Game" }
+    /// Launcher line under the name: "Version 01.00", or an em dash
+    /// when no PARAM.SFO/APP_VER was found — never a made-up number.
+    var versionText: String {
+        version.map { "Version \($0)" } ?? "Version \u{2014}"
+    }
     var hasGameData: Bool { title != nil || icon != nil }
 
     static func == (lhs: GameInfo, rhs: GameInfo) -> Bool {
         lhs.title == rhs.title && lhs.titleID == rhs.titleID
+            && lhs.version == rhs.version
             && lhs.sourceDescription == rhs.sourceDescription
             && (lhs.icon == nil) == (rhs.icon == nil)
             && (lhs.heroImage == nil) == (rhs.heroImage == nil)
@@ -78,6 +87,7 @@ final class GameInfoLoader: ObservableObject {
             return GameInfo(
                 title: ParamSFO.title(from: fields),
                 titleID: fields["TITLE_ID"],
+                version: fields["APP_VER"],
                 icon: icon.flatMap { UIImage(contentsOfFile: $0.path) },
                 heroImage: hero.flatMap { UIImage(contentsOfFile: $0.path) },
                 sourceDescription: dir.lastPathComponent)

@@ -46,6 +46,8 @@ const void *ps3native_guest_frame_pixels(void) { return 0; }
 uint32_t ps3native_guest_frame_width(void) { return 0; }
 uint32_t ps3native_guest_frame_height(void) { return 0; }
 uint64_t ps3native_guest_frame_counter(void) { return 0; }
+uint64_t ps3native_guest_presented(void) { return 0; }
+uint64_t ps3native_guest_draws(void) { return 0; }
 #else
 
 #include <stdatomic.h>
@@ -66,6 +68,11 @@ uint64_t ps3native_guest_frame_counter(void) { return 0; }
  * (counted + logged) instead of stalling the guest. */
 #define PRESENT_PIXEL_BUDGET (9u * 1280u * 720u)
 #define TEX_CACHE_ENTRIES 8
+/* Initial waiting frame: opaque dark slate, deliberately not the
+ * black a guest clear produces, so "present is up, guest has not
+ * drawn yet" is distinguishable on device from a black game frame.
+ * BGRA8 as u32 0xAARRGGBB in LE memory: R=0x1B G=0x24 B=0x31. */
+#define PRESENT_WAITING_ARGB 0xFF1B2431u
 
 typedef struct {
     u32 key_offset, key_format, key_rect, key_control1, key_checksum;
@@ -85,7 +92,10 @@ typedef struct {
     atomic_ullong counter;
     const rsx_state *state;
     u32 clear_argb;
-    u64 frames, draws, clears, textured_draws, dropped_draws;
+    /* frames = published-with-new-pixels (waiting frame included);
+     * read cross-thread by shell/heartbeat via the getters below. */
+    atomic_ullong frames, draws;
+    u64 clears, textured_draws, dropped_draws;
     u64 pixels_this_frame;
     TexEntry tex[TEX_CACHE_ENTRIES];
     u64 tex_clock;
@@ -823,27 +833,54 @@ int ps3native_present_init(uint32_t width, uint32_t height)
     size_t pixels = (size_t)width * height;
     for (int i = 0; i < PRESENT_BUFFERS; i++) {
         s_p.fb[i] = (u32 *)calloc(pixels, sizeof(u32));
-        if (!s_p.fb[i]) return -1;
-        /* Opaque black until the guest's first clear. */
-        for (size_t k = 0; k < pixels; k++) s_p.fb[i][k] = 0xFF000000u;
+        if (!s_p.fb[i]) goto oom;
+        /* Dark waiting colour until the guest's first clear/draw. */
+        for (size_t k = 0; k < pixels; k++)
+            s_p.fb[i][k] = PRESENT_WAITING_ARGB;
     }
     s_p.depth = (float *)malloc(pixels * sizeof(float));
-    if (!s_p.depth) return -1;
+    if (!s_p.depth) goto oom;
     for (size_t k = 0; k < pixels; k++) s_p.depth[k] = 1.0f;
     atomic_store(&s_p.front, 0);
     s_p.back = 1;
     atomic_store(&s_p.counter, 0);
+    atomic_store(&s_p.frames, 0);
+    atomic_store(&s_p.draws, 0);
     rsx_set_backend(&s_present_backend);
     fprintf(stderr, "[present] software RSX backend up %ux%u BGRA8 "
                     "(shell blits front buffer; DXT CPU-decoded)\n",
             width, height);
     fflush(stderr);
+    /* Publish the waiting frame now: shell gets pixels + counter>=1
+     * immediately, before any guest clear/draw/flip. */
+    s_p.dirty = 1;
+    ps3native_present_frame();
     return 0;
+oom:
+    /* Leave no half-allocated state a retry would mistake for up. */
+    for (int i = 0; i < PRESENT_BUFFERS; i++) {
+        free(s_p.fb[i]);
+        s_p.fb[i] = NULL;
+    }
+    free(s_p.depth);
+    s_p.depth = NULL;
+    s_p.width = s_p.height = 0;
+    return -1;
 }
 
 void ps3native_present_frame(void)
 {
-    if (!s_p.fb[0] || !s_p.dirty) return;
+    if (!s_p.fb[0]) return;
+    if (!s_p.dirty) {
+        /* Flip with nothing cleared/drawn since the last publish:
+         * re-publish the front buffer unchanged.  Counter advances
+         * so the shell sees the guest flipping (alive, static
+         * frame) instead of a frozen counter; no rotation/memcpy
+         * needed because back already carries the front image. */
+        atomic_fetch_add(&s_p.counter, 1);
+        s_p.pixels_this_frame = 0;
+        return;
+    }
     s_p.dirty = 0;
     int old_front = atomic_load(&s_p.front);
     atomic_store(&s_p.front, s_p.back);
@@ -857,17 +894,20 @@ void ps3native_present_frame(void)
      * frame do not care, titles that draw incrementally do. */
     memcpy(s_p.fb[s_p.back], s_p.fb[atomic_load(&s_p.front)],
            (size_t)s_p.width * s_p.height * sizeof(u32));
-    s_p.frames++;
+    unsigned long long frames =
+        atomic_fetch_add(&s_p.frames, 1) + 1;
     atomic_fetch_add(&s_p.counter, 1);
     s_p.pixels_this_frame = 0;
-    if (s_p.frames == 1 || s_p.frames % 300 == 0) {
+    /* Frame 1 is the waiting frame from present_init; frame 2 is
+     * the guest's first real publish -- log both, then every 300. */
+    if (frames <= 2 || frames % 300 == 0) {
         u32 centre = s_p.fb[atomic_load(&s_p.front)]
             [(size_t)(s_p.height / 2) * s_p.width + s_p.width / 2];
         fprintf(stderr, "[present] frame %llu draws %llu "
                         "(textured %llu, dropped %llu) clears %llu "
                         "centre BGRA %08X clear %08X\n",
-                (unsigned long long)s_p.frames,
-                (unsigned long long)s_p.draws,
+                frames,
+                (unsigned long long)atomic_load(&s_p.draws),
                 (unsigned long long)s_p.textured_draws,
                 (unsigned long long)s_p.dropped_draws,
                 (unsigned long long)s_p.clears,
@@ -888,5 +928,15 @@ uint32_t ps3native_guest_frame_height(void) { return s_p.height; }
 uint64_t ps3native_guest_frame_counter(void)
 {
     return (uint64_t)atomic_load(&s_p.counter);
+}
+
+uint64_t ps3native_guest_presented(void)
+{
+    return (uint64_t)atomic_load(&s_p.frames);
+}
+
+uint64_t ps3native_guest_draws(void)
+{
+    return (uint64_t)atomic_load(&s_p.draws);
 }
 #endif /* rsx_commands.h present */

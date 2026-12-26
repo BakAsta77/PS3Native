@@ -16,6 +16,8 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import plistlib
+import struct
 import re
 import shutil
 import subprocess
@@ -32,6 +34,7 @@ for _p in (APP_DIR, ROOT / "builder"):
         sys.path.insert(0, str(_p))
 
 import guest_build  # noqa: E402
+import png_icon  # noqa: E402
 import runtime_link  # noqa: E402
 from cancel import BuildCancelled, CancelToken  # noqa: E402,F401
 import ps3native_builder as builder  # noqa: E402
@@ -106,9 +109,55 @@ def find_shell_ipa(explicit: Path | None = None) -> Path | None:
     return None
 
 
+def parse_param_sfo(data: bytes) -> dict:
+    """String fields from PARAM.SFO (PSF), bounds-checked."""
+    if len(data) < 20 or data[:4] != b"\x00PSF":
+        return {}
+    key_table, data_table, count = struct.unpack_from("<III", data, 8)
+    fields = {}
+    for i in range(min(count, 512)):
+        entry = 20 + i * 16
+        if entry + 16 > len(data):
+            break
+        key_off, fmt, length, _max, data_off = struct.unpack_from(
+            "<HHIII", data, entry)
+        if fmt not in (0x0200, 0x0204):
+            continue
+        k = key_table + key_off
+        end = data.find(b"\x00", k)
+        if end < 0:
+            continue
+        key = data[k:end].decode("ascii", "ignore")
+        start = data_table + data_off
+        value = data[start:start + length].split(b"\x00")[0]
+        if key and value:
+            fields[key] = value.decode("utf-8", "ignore")
+    return fields
+
+
+def game_display_title(fields: dict, title_id: str) -> str:
+    title = fields.get("TITLE") or next(
+        (fields[k] for k in sorted(fields)
+         if k.startswith("TITLE_") and k != "TITLE_ID"), "")
+    title = title.replace("\u2122", "").replace("\u00ae", "").strip()
+    return title or title_id
+
+
+def ipa_filename(title: str, title_id: str) -> str:
+    stem = re.sub(r"[^A-Za-z0-9]+", "-", title).strip("-")
+    return f"{stem or title_id}.ipa"
+
+
+
 def _package_ipa(shell_ipa: Path, guest: Path, output: Path,
-                 title_id: str, log, cancel_token=None) -> Path:
-    """Insert guest.dylib into the shell IPA -> <TITLE>-PS3Native.ipa.
+                 title_id: str, log, cancel_token=None,
+                 game_title: str | None = None,
+                 icon_png: bytes | None = None) -> Path:
+    """Insert guest.dylib into shell IPA -> <Game-Name>.ipa.
+
+    Per-game identity (nxnative-style): CFBundleDisplayName/Name =
+    game title, AppIcon sizes generated from the game's ICON0.PNG.
+    Engine icon remains only as shell fallback when no game icon.
 
     Copies only Payload/<App>.app entries, preserving entry order,
     compression type and unix permissions (the app binary's executable
@@ -117,8 +166,16 @@ def _package_ipa(shell_ipa: Path, guest: Path, output: Path,
     Written to a temp file and atomically renamed, so a cancelled or
     failed package never leaves a half-written IPA behind.
     Raises ValueError/BadZipFile/OSError on an unusable shell."""
-    final = output / f"{title_id}-PS3Native.ipa"
-    tmp = output / f".{title_id}-PS3Native.ipa.tmp"
+    display = game_title or title_id
+    final = output / ipa_filename(display, title_id)
+    tmp = output / f".{final.name}.tmp"
+    icons = {}
+    if icon_png:
+        try:
+            icons = png_icon.icon_set(icon_png)
+        except ValueError as exc:
+            log(f"[package] WARNING game icon unusable ({exc}); "
+                "keeping engine icon")
     with zipfile.ZipFile(shell_ipa) as zin:
         infos = zin.infolist()
         app_roots = set()
@@ -133,6 +190,10 @@ def _package_ipa(shell_ipa: Path, guest: Path, output: Path,
                 f"found {sorted(app_roots) or 'none'}")
         app = app_roots.pop()
         guest_entry = f"Payload/{app}/guest.dylib"
+        plist_entry = f"Payload/{app}/Info.plist"
+        icon_entries = {f"Payload/{app}/{name}": data
+                        for name, data in icons.items()}
+        written_icons = set()
         prefix = f"Payload/{app}/"
         guest_written = False
         seen: set[str] = set()
@@ -159,7 +220,25 @@ def _package_ipa(shell_ipa: Path, guest: Path, output: Path,
                     entry.external_attr = info.external_attr
                     entry.internal_attr = info.internal_attr
                     entry.create_system = info.create_system
-                    if name == guest_entry:
+                    if name == plist_entry:
+                        entry.compress_type = zipfile.ZIP_DEFLATED
+                        info_plist = plistlib.loads(zin.read(info)) or {}
+                        info_plist["CFBundleDisplayName"] = display
+                        info_plist["CFBundleName"] = display
+                        if icons:
+                            names = [n[:-4] for n in icons]
+                            for key in ("CFBundleIcons",
+                                        "CFBundleIcons~ipad"):
+                                info_plist[key] = {
+                                    "CFBundlePrimaryIcon": {
+                                        "CFBundleIconFiles": names,
+                                        "UIPrerenderedIcon": False}}
+                        zout.writestr(entry, plistlib.dumps(info_plist))
+                    elif name in icon_entries:
+                        entry.compress_type = zipfile.ZIP_DEFLATED
+                        zout.writestr(entry, icon_entries[name])
+                        written_icons.add(name)
+                    elif name == guest_entry:
                         entry.compress_type = zipfile.ZIP_DEFLATED
                         with guest.open("rb") as src, \
                                 zout.open(entry, "w") as dst:
@@ -171,6 +250,13 @@ def _package_ipa(shell_ipa: Path, guest: Path, output: Path,
                         with zin.open(info) as src, \
                                 zout.open(entry, "w") as dst:
                             shutil.copyfileobj(src, dst, 1024 * 1024)
+                for name, data in icon_entries.items():
+                    if name not in written_icons:
+                        entry = zipfile.ZipInfo(name)
+                        entry.compress_type = zipfile.ZIP_DEFLATED
+                        entry.external_attr = 0o644 << 16
+                        entry.create_system = 3
+                        zout.writestr(entry, data)
                 if not guest_written:
                     entry = zipfile.ZipInfo(guest_entry)
                     entry.compress_type = zipfile.ZIP_DEFLATED
@@ -183,8 +269,14 @@ def _package_ipa(shell_ipa: Path, guest: Path, output: Path,
             tmp.unlink(missing_ok=True)
             raise
     tmp.replace(final)
+    with zipfile.ZipFile(final) as zcheck:
+        names = set(zcheck.namelist())
+        assert guest_entry in names and plist_entry in names
+        if icons:
+            assert all(n in names for n in icon_entries), "icons missing"
     log(f"[package] IPA: {final} "
-        f"({final.stat().st_size / 2**20:.1f} MiB, guest inside {app})")
+        f"({final.stat().st_size / 2**20:.1f} MiB, guest inside {app}, "
+        f"name '{display}', icons {len(icons) or 'engine'})")
     return final
 
 
@@ -267,13 +359,18 @@ def _copy_tree_resumable(src: Path, dst: Path, log,
 def entry_shim(title_id: str = "BLES00758") -> str:
     """Generated guest entry: stage2/3 boot.
 
-    Runtime init (arena, settings env, ELF, PARAM.SFO title,
-    HLE/lv2/SPU registration), then frame-clock thread (60Hz
-    vblank/flip + FIFO drain, upstream boot_main cadence), watchdog
-    heartbeat (last HLE, inflight, flips, main ctx cia/lr), and
-    ppu_run(entry, 0x0FF00000) on a dedicated 64MB-stack guest
-    thread. PLAY returns immediately; second PLAY while running is
-    a no-op log; after guest exit it reports rc (relaunch to reboot).
+    Runtime init (proven env knobs first -- SPU_INTERP_UNLIFTED=1,
+    GCM_HANDLER_THREAD=1 -- then arena, settings env, ELF,
+    PARAM.SFO title, HLE/lv2/SPU registration), then frame-clock
+    thread (60Hz vblank/flip + FIFO drain, upstream boot_main
+    cadence), watchdog heartbeat (last HLE, inflight, flips,
+    presented/draws, main ctx cia/lr), and ppu_run(entry,
+    0x0FF00000) on a dedicated 256MB-stack guest thread (Bakugan
+    iOS proven size; was 64MB). PLAY dispatches async and returns
+    0 immediately; the shell polls ps3native_guest_state/flips/
+    last_hle/rc (0 idle, 1 running, 2 exited) instead of treating
+    that 0 as "entry finished". Second PLAY while running is a
+    no-op log; after guest exit it reports rc (relaunch to reboot).
     """
     spu_register = f"ps3native_{title_id.lower()}_spu_register_all"
     return r"""/* Generated by PS3Native pipeline: guest entry + host symbols.
@@ -326,6 +423,10 @@ int cellGcm_take_flip_pending(void);
  * published BGRA framebuffer; replaces null-backend vtable. */
 int ps3native_present_init(uint32_t width, uint32_t height);
 void ps3native_present_frame(void);
+/* Present diagnostics (app/guest_present.c, always linked): frames
+ * published with new pixels + backend draw calls, for heartbeat. */
+uint64_t ps3native_guest_presented(void);
+uint64_t ps3native_guest_draws(void);
 unsigned cellGcm_flip_request_count(void);
 /* Watchdog breadcrumbs (runtime/ppu/ppu_hle.cpp). */
 extern uint32_t g_last_hle_nid;
@@ -470,10 +571,29 @@ static volatile unsigned s_frames = 0;
 static uint32_t s_entry_opd = 0;
 static uint64_t s_boot_ms = 0;
 
+/* ---- guest state ABI (shell polls this; entry returns 0 async) ----
+ * 0 idle (never dispatched / sync init failure), 1 running,
+ * 2 exited (rc valid).  Without this the shell saw entry return 0
+ * and dropped out of .running, killing HUD/status while the guest
+ * was still booting, and a guest death was invisible. */
+int ps3native_guest_state(void) {
+    if (s_guest_done) return 2;
+    if (s_guest_running) return 1;
+    return 0;
+}
+unsigned ps3native_guest_flips(void) {
+    return cellGcm_flip_request_count();
+}
+const char *ps3native_guest_last_hle(void) {
+    return g_last_hle_name ? g_last_hle_name : "";
+}
+int ps3native_guest_rc(void) { return s_guest_rc; }
+
 static void *ps3n_frame_clock(void *arg) {
     (void)arg;
     ps3n_log("frame clock thread up (60Hz vblank/flip + FIFO drain)");
     uint64_t next_tick = ps3n_now_ms();
+    unsigned last_flip_count = 0;
     while (!s_guest_done) {
         cellGcm_fifo_kick_wait(4);
         uint64_t now = ps3n_now_ms();
@@ -495,6 +615,18 @@ static void *ps3n_frame_clock(void *arg) {
             ps3native_present_frame();
         }
         cellGcm_rsx_process_fifo();
+        /* PrepareFlip titles never set flip_pending (upstream
+         * template fallback): present on flip-count change, and
+         * freely before first flip. Dirty gate makes extra calls
+         * cheap; empty flip still advances counter. */
+        unsigned flip_count = cellGcm_flip_request_count();
+        if (flip_count != last_flip_count || flip_count == 0) {
+            if (flip_count) {
+                s_frames++;
+                ps3native_present_frame();
+            }
+            last_flip_count = flip_count;
+        }
     }
     printf("[ps3native] frame clock stop: %u flips presented\n", s_frames);
     fflush(stdout);
@@ -517,9 +649,13 @@ static void *ps3n_watchdog(void *arg) {
         if (ctx) { cia = (uint32_t)ctx->cia; lr = (uint32_t)ctx->lr; }
         unsigned flips = cellGcm_flip_request_count();
         printf("[ps3native] heartbeat t=%llus flips=%u (+%u) "
+               "presented=%llu draws=%llu "
                "lastHLE=0x%08X %s inflight=%d%s%s cia=0x%08X lr=0x%08X\n",
                (unsigned long long)((ps3n_now_ms() - s_boot_ms) / 1000),
-               flips, flips - last_flips, g_last_hle_nid,
+               flips, flips - last_flips,
+               (unsigned long long)ps3native_guest_presented(),
+               (unsigned long long)ps3native_guest_draws(),
+               g_last_hle_nid,
                g_last_hle_name ? g_last_hle_name : "", inflight,
                inflight ? " in " : "", in_name, cia, lr);
         fflush(stdout);
@@ -531,13 +667,19 @@ static void *ps3n_watchdog(void *arg) {
 static void *ps3n_guest_thread(void *arg) {
     (void)arg;
     printf("[ps3native] guest thread: ppu_run entry OPD 0x%08X "
-           "stack top 0x%08X\n", s_entry_opd, PS3N_STACK_TOP);
+           "stack top 0x%08X host stack 256MB\n",
+           s_entry_opd, PS3N_STACK_TOP);
     fflush(stdout);
     int rc = ppu_run(s_entry_opd, PS3N_STACK_TOP);
     s_guest_rc = g_sys_process_exit_called ? g_sys_process_exit_code : rc;
-    printf("[ps3native] ppu_run returned %d (guest rc %d, flips %u)\n",
-           rc, s_guest_rc, s_frames);
+    printf("[ps3native] ppu_run returned %d (guest rc %d, flips %u, "
+           "presented %llu, draws %llu, lastHLE %s)\n",
+           rc, s_guest_rc, cellGcm_flip_request_count(),
+           (unsigned long long)ps3native_guest_presented(),
+           (unsigned long long)ps3native_guest_draws(),
+           g_last_hle_name ? g_last_hle_name : "");
     fflush(stdout);
+    /* rc is set before done flips state to 2 (exited) for the shell. */
     s_guest_done = 1;
     s_guest_running = 0;
     return 0;
@@ -573,6 +715,18 @@ int ps3native_guest_entry(void) {
     }
     if (!s_init_done) {
         ps3n_log("guest entry: runtime init + boot");
+        /* Proven/candidate runtime knobs, set before any HLE/lv2/
+         * SPU/GCM registration: both are lazily cached on first
+         * read upstream (spu_channels.c / cellGcmSys.c), so setting
+         * them later would silently not apply.
+         * SPU_INTERP_UNLIFTED=1: Bakugan iOS proven -- unlifted SPU
+         * code runs via interpreter instead of dying.
+         * GCM_HANDLER_THREAD=1: candidate -- vblank/flip handlers
+         * delivered on a dedicated interrupt thread. */
+        setenv("SPU_INTERP_UNLIFTED", "1", 1);
+        setenv("GCM_HANDLER_THREAD", "1", 1);
+        ps3n_log("env SPU_INTERP_UNLIFTED=1 GCM_HANDLER_THREAD=1 "
+                 "(set before registration)");
         g_ps3_guest_caller = ps3native_guest_caller;
         if (ps3native_alloc_arena() != 0) {
             ps3n_log("ERROR guest arena mmap failed");
@@ -650,14 +804,21 @@ int ps3native_guest_entry(void) {
         ps3n_log("present backend init FAILED (headless boot)");
     s_boot_ms = ps3n_now_ms();
     s_guest_running = 1;
+    /* Guest host stack 256MB (Bakugan iOS proven), not 64MB: deep
+     * lifted call chains + HLE run on this thread.  Virtual until
+     * touched, so the reservation itself costs no resident memory. */
     if (ps3n_spawn(ps3n_frame_clock, 4u * 1024 * 1024, "frame-clock") != 0 ||
         ps3n_spawn(ps3n_watchdog, 1024 * 1024, "watchdog") != 0 ||
-        ps3n_spawn(ps3n_guest_thread, 64u * 1024 * 1024, "guest") != 0) {
+        ps3n_spawn(ps3n_guest_thread, 256u * 1024 * 1024, "guest") != 0) {
         s_guest_running = 0;
+        s_guest_rc = 4;
         s_guest_done = 1;
         return 4;
     }
     ps3n_log("boot dispatched: guest thread running, watch heartbeat");
+    /* Async dispatch: 0 means "booting", not "finished".  Shell
+     * polls ps3native_guest_state() for running/exited + rc. */
+    ps3n_log("entry returning 0 (async; guest state=running)");
     return 0;
 }
 const char *ps3native_guest_name(void) { return "PS3Native guest"; }
@@ -948,7 +1109,13 @@ def build_game(iso: Path, profile_path: Path, work_dir: Path,
     # bundled with the app. Missing/broken shell must not waste the
     # compile: warn clearly, keep guest+data, drop any stale IPA from
     # an earlier run so an old guest is never installed by mistake.
-    ipa_final = output / f"{title_id}-PS3Native.ipa"
+    sfo_path = extracted / "PS3_GAME" / "PARAM.SFO"
+    sfo_fields = (parse_param_sfo(sfo_path.read_bytes())
+                  if sfo_path.is_file() else {})
+    game_title = game_display_title(sfo_fields, title_id)
+    icon_path = extracted / "PS3_GAME" / "ICON0.PNG"
+    game_icon = icon_path.read_bytes() if icon_path.is_file() else None
+    ipa_final = output / ipa_filename(game_title, title_id)
     ipa_name: str | None = None
     ipa_error: str | None = None
     shell = find_shell_ipa(shell_ipa)
@@ -961,7 +1128,7 @@ def build_game(iso: Path, profile_path: Path, work_dir: Path,
     else:
         try:
             _package_ipa(shell, guest, output, title_id, log,
-                         cancel_token=cancel_token)
+                         cancel_token=cancel_token, game_title=game_title, icon_png=game_icon)
             ipa_name = ipa_final.name
         except BuildCancelled:
             raise  # cancel is not a packaging failure; never swallow it
@@ -971,12 +1138,14 @@ def build_game(iso: Path, profile_path: Path, work_dir: Path,
             log(f"[package] WARNING: could not package IPA from "
                 f"{shell}: {exc} — guest.dylib + data are complete; "
                 "replace the shell and Build again (compile cached).")
-    if ipa_name is None and ipa_final.is_file():
-        ipa_final.unlink()
-        log("[package] removed stale IPA from an earlier run")
+    for stale in output.glob("*.ipa"):
+        if stale.name != ipa_name:
+            stale.unlink()
+            log(f"[package] removed stale IPA {stale.name}")
     manifest = {
         "builder": "PS3Native desktop app pipeline",
         "titleId": title_id,
+        "gameTitle": game_title,
         "region": profile["region"],
         "appVersion": profile["appVersion"],
         "profileStatus": profile["status"],

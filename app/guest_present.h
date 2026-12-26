@@ -44,13 +44,23 @@ extern "C" {
  * any previously registered vtable backend (e.g. rsx_null_backend),
  * so call it after -- or instead of -- rsx_null_backend_init().
  * Idempotent: a second call keeps the existing buffers.  Returns 0
- * on success, -1 on allocation failure (no backend registered). */
+ * on success, -1 on allocation failure (no backend registered).
+ *
+ * On success it immediately publishes an initial dark "waiting"
+ * frame (distinct slate, not black), so the shell has a visible
+ * frame and frame_counter() >= 1 before the guest's first
+ * clear/draw/flip -- a black screen then means the guest really
+ * presented black, not that present never ran. */
 int ps3native_present_init(uint32_t width, uint32_t height);
 
-/* Publish the frame drawn since the last publish: rotate the triple
- * buffer and bump the frame counter the shell watches.  No-op when
- * nothing was cleared/drawn since the last publish, so calling it
- * both from the flip path and the host present path is safe. */
+/* Publish at a guest flip boundary.  When something was
+ * cleared/drawn since the last publish, rotate the triple buffer;
+ * even when nothing was drawn the counter still advances (the
+ * front buffer is re-published unchanged), so a title flipping a
+ * static/menu frame -- or a boot that flips before drawing --
+ * is visible to the shell as alive instead of looking frozen.
+ * Calling it both from the flip path and the host present path
+ * for one flip only costs an extra counter bump / re-upload. */
 void ps3native_present_frame(void);
 
 /* --- shell frame ABI (dlsym'd by GuestLoader) ---------------------- */
@@ -64,8 +74,16 @@ void ps3native_present_frame(void);
 const void *ps3native_guest_frame_pixels(void);
 uint32_t ps3native_guest_frame_width(void);
 uint32_t ps3native_guest_frame_height(void);
-/* Monotonic published-frame count; 0 = nothing published yet. */
+/* Monotonic published-frame count; 0 = present not initialised,
+ * >= 1 once ps3native_present_init() published the waiting frame,
+ * then +1 per flip publish (drawn or not). */
 uint64_t ps3native_guest_frame_counter(void);
+/* Boot diagnostics for the shell status line / entry heartbeat:
+ * frames actually published with new pixels (waiting frame
+ * included) and total backend draw calls seen.  Both 0 before
+ * init; safe to call from any thread. */
+uint64_t ps3native_guest_presented(void);
+uint64_t ps3native_guest_draws(void);
 
 #ifdef __cplusplus
 }

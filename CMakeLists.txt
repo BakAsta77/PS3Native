@@ -24,10 +24,19 @@ if(CMAKE_SYSTEM_NAME STREQUAL "iOS")
         templates/ios-app/SettingsStore.swift
         templates/ios-app/GameInfo.swift
         templates/ios-app/SettingsView.swift
-        templates/ios-app/AppIcon1024.png
+        templates/ios-app/icons/AppIcon120.png
+        templates/ios-app/icons/AppIcon180.png
+        templates/ios-app/icons/AppIcon152.png
+        templates/ios-app/icons/AppIcon167.png
+        templates/ios-app/icons/AppIcon1024.png
     )
-    set_source_files_properties(templates/ios-app/AppIcon1024.png PROPERTIES
-        MACOSX_PACKAGE_LOCATION Resources
+    set_source_files_properties(
+        templates/ios-app/icons/AppIcon120.png
+        templates/ios-app/icons/AppIcon180.png
+        templates/ios-app/icons/AppIcon152.png
+        templates/ios-app/icons/AppIcon167.png
+        templates/ios-app/icons/AppIcon1024.png
+        PROPERTIES MACOSX_PACKAGE_LOCATION Resources
     )
     target_link_libraries(PS3Native PRIVATE
         psnative_core

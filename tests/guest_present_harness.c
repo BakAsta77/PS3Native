@@ -64,11 +64,23 @@ int main(void)
     vm_base = (u8 *)calloc(1, 1u << 20);
     if (!vm_base) return 2;
 
+    CHECK(ps3native_guest_frame_counter() == 0,
+          "counter not 0 before init");
+    CHECK(ps3native_guest_presented() == 0 &&
+          ps3native_guest_draws() == 0, "stats not 0 before init");
     CHECK(ps3native_present_init(64, 64) == 0, "present_init failed");
     CHECK(s_backend != NULL, "backend not registered");
     CHECK(ps3native_guest_frame_width() == 64 &&
           ps3native_guest_frame_height() == 64, "frame size wrong");
-    CHECK(ps3native_guest_frame_counter() == 0, "counter not 0 at boot");
+    /* Waiting frame published by init: counter>=1, distinct dark
+     * slate (not black), presented counts it, no draws yet. */
+    CHECK(ps3native_guest_frame_counter() == 1,
+          "waiting frame not published at init, counter=%llu",
+          (unsigned long long)ps3native_guest_frame_counter());
+    CHECK(pixel_at(32, 32) == 0xFF1B2431u,
+          "waiting centre = %08X, want dark slate", pixel_at(32, 32));
+    CHECK(ps3native_guest_presented() == 1, "presented after init");
+    CHECK(ps3native_guest_draws() == 0, "draws after init");
 
     rsx_state st;
     memset(&st, 0, sizeof st);
@@ -80,12 +92,19 @@ int main(void)
     /* Clear to blue, publish: shell-visible BGRA centre = blue. */
     s_backend->clear(s_backend->userdata, 0xF1, 0xFF0000FFu, 1.0f, 0);
     ps3native_present_frame();
-    CHECK(ps3native_guest_frame_counter() == 1, "counter after clear");
+    CHECK(ps3native_guest_frame_counter() == 2, "counter after clear");
+    CHECK(ps3native_guest_presented() == 2, "presented after clear");
     CHECK(pixel_at(32, 32) == 0xFF0000FFu,
           "centre after blue clear = %08X", pixel_at(32, 32));
-    /* Publish with nothing drawn is a no-op (flip + host present). */
+    /* Flip with nothing drawn still publishes: counter advances
+     * (guest alive, static frame), pixels + presented unchanged. */
     ps3native_present_frame();
-    CHECK(ps3native_guest_frame_counter() == 1, "empty publish bumped");
+    CHECK(ps3native_guest_frame_counter() == 3,
+          "empty flip publish did not advance counter");
+    CHECK(ps3native_guest_presented() == 2,
+          "empty flip counted as presented-with-pixels");
+    CHECK(pixel_at(32, 32) == 0xFF0000FFu,
+          "empty flip changed pixels: %08X", pixel_at(32, 32));
 
     /* Guest memory layout (offsets into vm_base):
      *   0x1000 positions (4 x float4 BE), 0x1100 colours,
@@ -118,7 +137,9 @@ int main(void)
     s_backend->draw_arrays(s_backend->userdata,
                            RSX_PRIMITIVE_TRIANGLE_STRIP, 0, 4);
     ps3native_present_frame();
-    CHECK(ps3native_guest_frame_counter() == 2, "counter after quad");
+    CHECK(ps3native_guest_frame_counter() == 4, "counter after quad");
+    CHECK(ps3native_guest_presented() == 3, "presented after quad");
+    CHECK(ps3native_guest_draws() == 1, "draws after quad");
     u32 left = pixel_at(16, 32), right = pixel_at(48, 32);
     CHECK(((left >> 16) & 0xFFu) > 200 && (left & 0xFFu) < 60,
           "left half should be DXT red, got %08X", left);
@@ -167,6 +188,13 @@ int main(void)
           pixel_at(24, 32));
     CHECK(pixel_at(4, 32) == 0xFF000000u,
           "scaled quad should not reach x=4, got %08X", pixel_at(4, 32));
+
+    CHECK(ps3native_guest_draws() == 3,
+          "total draws = %llu, want 3",
+          (unsigned long long)ps3native_guest_draws());
+    CHECK(ps3native_guest_presented() == 5,
+          "total presented = %llu, want 5 (waiting+clear+3 draws)",
+          (unsigned long long)ps3native_guest_presented());
 
     if (failures) {
         printf("guest_present harness: %d failure(s)\n", failures);

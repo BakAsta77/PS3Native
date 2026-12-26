@@ -36,8 +36,17 @@ class GuestPresentTests(unittest.TestCase):
         for symbol in ("ps3native_present_init",
                        "ps3native_present_frame",
                        "ps3native_guest_frame_pixels",
-                       "ps3native_guest_frame_counter"):
+                       "ps3native_guest_frame_counter",
+                       "ps3native_guest_presented",
+                       "ps3native_guest_draws"):
             self.assertIn(symbol, text)
+        # Waiting frame + flip-publish contract (boot visibility):
+        # init publishes dark slate, empty flip still advances.
+        source = runtime_link.PRESENT_SOURCE.read_text()
+        self.assertIn("PRESENT_WAITING_ARGB 0xFF1B2431u", source)
+        self.assertIn("s_p.dirty = 1;\n    ps3native_present_frame();",
+                      source)
+        self.assertIn("if (!s_p.dirty)", source)
 
     def test_host_harness(self):
         with tempfile.TemporaryDirectory() as tmp:
