@@ -4,9 +4,10 @@ Builds per-game guest.dylib + data folder from a supported PS3 dump.
 Signing/installing is done by external apps (Impactor, Sideloadly,
 AltStore/SideStore, ESign) -- this app never handles Apple IDs.
 
-Design: cinematic dark hero, one dominant gold accent, spacing tokens
-(8/16/24/32), one huge primary Build action, stage tracker as the
-signature element. Pure-stdlib Tkinter; stage parsing below is pure
+Design D "Liquid Glass After-Dark" (Banana pick): editorial hero,
+vertical glowing pipeline, gold luminescent accent, faked-static
+glass panels over a generated gradient+glow background (Tkinter has
+no backdrop blur). Pure-stdlib Tkinter; stage parsing below is pure
 functions so it is unit-testable without a display.
 """
 from __future__ import annotations
@@ -28,18 +29,18 @@ sys.path.insert(0, str(ROOT / "builder"))
 import guest_build  # noqa: E402
 
 # --- design tokens ----------------------------------------------------
-BG = "#070a12"        # deep navy-black hero background
+BG = "#0a0c14"        # deep navy-black hero background
 BG2 = "#0b0f1a"       # panel wash
-CARD = "#121826"      # card surface
+CARD = "#211d26"      # card surface
 CARD_HOVER = "#1a2236"
 BORDER = "#232d45"
-TEXT = "#f4f6fb"
-MUTED = "#97a3ba"
-FAINT = "#5d6a84"
+TEXT = "#f5f1e8"
+MUTED = "#b8b0a0"
+FAINT = "#9d968a"
 ACCENT = "#e8b34b"    # gold, the one sharp accent
 ACCENT_HOVER = "#f2c465"
 ACCENT_INK = "#191204"
-GREEN = "#4ade80"
+GREEN = "#9fe8b4"
 RED = "#f87171"
 AMBER = "#fbbf24"
 BLUE = "#7dd3fc"
@@ -210,11 +211,12 @@ def node_colours(state: str, pulse_on: bool = True):
 
 def render_node_rows(state: str, index: int, pulse_on: bool = True,
                      size: int = _NODE_SIZE,
-                     ss: int = _NODE_SS) -> list[list[str]]:
-    """Supersampled AA node as rows of #rrggbb, blended over CARD."""
+                     ss: int = _NODE_SS,
+                     bg: str = CARD) -> list[list[str]]:
+    """Supersampled AA node as rows of #rrggbb, blended over bg."""
     fill, ring, gcol, glyph = node_colours(state, pulse_on)
     glyph = glyph or str(index + 1)
-    bg, fill_c, ring_c, glyph_c = (_rgb(CARD), _rgb(fill),
+    bg, fill_c, ring_c, glyph_c = (_rgb(bg), _rgb(fill),
                                    _rgb(ring), _rgb(gcol))
     half = size / 2.0
     r_out = half - 2.0            # outer ring radius
@@ -271,6 +273,37 @@ def run_cli(argv: list[str]) -> int:
     return gui()
 
 
+def _blend(a, b, t):
+    return tuple(round(a[i] + (b[i] - a[i]) * t) for i in range(3))
+
+
+def background_rows(w=590, h=380):
+    """After-dark gradient + gold glows, pure Python (no PIL).
+
+    Rendered at half size and zoomed 2x by Tk; gradients stay smooth.
+    Colours mirror mockup D: linear #0a0c14 -> #14101c -> #1c1206,
+    gold radial top-right, amber radial bottom-left.
+    """
+    c1, c2, c3 = _rgb("#0a0c14"), _rgb("#14101c"), _rgb("#1c1206")
+    gold, amber = _rgb(ACCENT), _rgb("#784814")
+    rows = []
+    for y in range(h):
+        row = []
+        v = y / max(h - 1, 1)
+        for x in range(w):
+            u = x / max(w - 1, 1)
+            t = min(1.0, (u * 0.55 + v * 0.75))
+            base = _blend(c1, c2, t * 1.6) if t < 0.55 else \
+                _blend(c2, c3, (t - 0.55) / 0.45)
+            d1 = ((u - 0.88) ** 2 + (v + 0.12) ** 2) ** 0.5
+            base = _blend(base, gold, max(0.0, 0.34 - d1 * 0.42))
+            d2 = ((u + 0.08) ** 2 + (v - 1.08) ** 2) ** 0.5
+            base = _blend(base, amber, max(0.0, 0.30 - d2 * 0.36))
+            row.append("#%02x%02x%02x" % base)
+        rows.append(row)
+    return rows
+
+
 def gui() -> int:
     import tkinter as tk
     from tkinter import filedialog, font as tkfont
@@ -292,8 +325,8 @@ def gui() -> int:
     except Exception:
         pass
     root.title("PS3Native — PS3 games, native on iPhone")
-    root.geometry("1180x760")
-    root.minsize(980, 640)
+    root.geometry("1240x800")
+    root.minsize(1040, 680)
     root.configure(bg=BG)
 
     families = set(tkfont.families(root))
@@ -301,157 +334,240 @@ def gui() -> int:
                if f in families), "TkDefaultFont")
     mono = next((f for f in ("Consolas", "DejaVu Sans Mono", "Menlo")
                  if f in families), "TkFixedFont")
+    light = next((f for f in ("Segoe UI Light", "Segoe UI",
+                              "DejaVu Sans") if f in families), ui)
 
-    def F(size, weight="normal"):
-        return (ui, size, weight)
+    def F(size, weight="normal", slant="roman", family=None):
+        return (family or ui, size, weight, slant)
 
     tracker = StageTracker()
     busy = threading.Lock()
     pulse = {"on": True}
+    pills = []          # pill buttons, for busy-lock disabling
+    keep_images = []    # Tk images must keep Python references
 
-    # --- header hero --------------------------------------------------
-    hero = tk.Frame(root, bg=BG)
-    hero.pack(fill="x", padx=32, pady=(24, 0))
-    title = tk.Frame(hero, bg=BG)
-    title.pack(side="left")
-    word = tk.Frame(title, bg=BG)
-    word.pack(anchor="w")
-    tk.Label(word, text="PS3", font=F(34, "bold"), fg=ACCENT,
-             bg=BG).pack(side="left")
-    tk.Label(word, text="Native", font=F(34, "bold"), fg=TEXT,
-             bg=BG).pack(side="left")
-    tk.Label(title, text="PS3 games → native iOS  •  guest.dylib + data "
-                         "folder  •  sign with your favourite external app",
-             font=F(11), fg=MUTED, bg=BG).pack(anchor="w", pady=(2, 0))
+    # --- after-dark background bitmap (faked glass base) --------------
+    bg_img = tk.PhotoImage(width=590, height=380)
+    bg_img.put(background_rows())
+    bg_img = bg_img.zoom(2, 2)
+    keep_images.append(bg_img)
+    bg_lbl = tk.Label(root, image=bg_img, borderwidth=0)
+    bg_lbl.place(x=0, y=0, relwidth=1, relheight=1)
 
-    chip = tk.Frame(hero, bg=CARD, highlightbackground=BORDER,
-                    highlightthickness=1)
-    chip.pack(side="right", pady=8)
-    tk.Label(chip, text="●  SUPPORTED TITLE", font=F(8, "bold"),
-             fg=ACCENT, bg=CARD).pack(anchor="w", padx=16, pady=(8, 0))
-    tk.Label(chip, text="Bakugan: Battle Brawlers", font=F(12, "bold"),
-             fg=TEXT, bg=CARD).pack(anchor="w", padx=16)
-    tk.Label(chip, text="BLES00758  •  Europe  •  bring your own dump",
-             font=F(9), fg=MUTED, bg=CARD).pack(anchor="w", padx=16,
-                                                pady=(0, 8))
-    tk.Frame(root, bg=BORDER, height=1).pack(fill="x", padx=32,
-                                             pady=(16, 0))
+    # Glass panels: solid colours pre-blended to look translucent over
+    # the glow (Tkinter has no backdrop blur), 1px light border,
+    # rounded corners drawn on a canvas behind an inner frame.
+    GLASS = "#211d26"       # hero, over dark violet
+    GLASS_R = "#2b2317"     # right panels, over gold glow
+    GLASS_LOG = "#1e1a20"
+    EDGE = "#4a4238"
 
-    # --- body: actions left, tracker+log right ------------------------
-    body = tk.Frame(root, bg=BG)
-    body.pack(fill="both", expand=True, padx=32, pady=16)
-    left = tk.Frame(body, bg=BG, width=320)
-    left.pack(side="left", fill="y", padx=(0, 16))
-    left.pack_propagate(False)
-    right = tk.Frame(body, bg=BG)
-    right.pack(side="left", fill="both", expand=True)
+    def glass_panel(parent, fill):
+        holder = tk.Frame(parent, bg="#17121a")
+        canvas = tk.Canvas(holder, bg="#17121a", highlightthickness=0)
+        canvas.place(x=0, y=0, relwidth=1, relheight=1)
+        inner = tk.Frame(holder, bg=fill)
+        inner.pack(fill="both", expand=True, padx=10, pady=10)
 
-    buttons: list[tk.Button] = []
+        def draw(_e=None):
+            w, h = holder.winfo_width(), holder.winfo_height()
+            if w < 20 or h < 20:
+                return
+            canvas.delete("all")
+            r = 24
+            canvas.create_arc(1, 1, 2 * r, 2 * r, start=90, extent=90,
+                              fill=fill, outline=EDGE)
+            canvas.create_arc(w - 2 * r, 1, w - 1, 2 * r, start=0,
+                              extent=90, fill=fill, outline=EDGE)
+            canvas.create_arc(1, h - 2 * r, 2 * r, h - 1, start=180,
+                              extent=90, fill=fill, outline=EDGE)
+            canvas.create_arc(w - 2 * r, h - 2 * r, w - 1, h - 1,
+                              start=270, extent=90, fill=fill,
+                              outline=EDGE)
+            canvas.create_rectangle(r, 1, w - r, h - 1, fill=fill,
+                                    outline="")
+            canvas.create_rectangle(1, r, w - 1, h - r, fill=fill,
+                                    outline="")
+            canvas.create_line(r, 1, w - r, 1, fill=EDGE)
+            canvas.create_line(r, h - 1, w - r, h - 1, fill=EDGE)
+            canvas.create_line(1, r, 1, h - r, fill=EDGE)
+            canvas.create_line(w - 1, r, w - 1, h - r, fill=EDGE)
+        holder.bind("<Configure>", draw)
+        return holder, inner
 
-    def hover(btn, normal, over):
-        btn.bind("<Enter>", lambda _e: btn.configure(bg=over))
-        btn.bind("<Leave>", lambda _e: btn.configure(bg=normal))
+    def pill(parent, text, command, primary=False, width=230):
+        """Supersampled pill button (rounded, gold or ghost)."""
+        h = 56
+        cv = tk.Canvas(parent, width=width, height=h, bg=GLASS,
+                       highlightthickness=0, cursor="hand2")
+        state = {"hover": False, "disabled": False}
 
-    # primary build card with drop-zone feel
-    card = tk.Frame(left, bg=CARD, highlightbackground=BORDER,
-                    highlightthickness=1)
-    card.pack(fill="x")
-    tk.Label(card, text="BUILD A GAME", font=F(9, "bold"), fg=ACCENT,
-             bg=CARD).pack(anchor="w", padx=20, pady=(16, 4))
-    tk.Label(card, text="Turn your PS3 dump into a native iPhone guest + data folder.",
-             font=F(13, "bold"), fg=TEXT, bg=CARD, wraplength=272,
-             justify="left").pack(anchor="w", padx=20)
-    drop = tk.Canvas(card, height=92, bg=BG2, highlightthickness=0,
-                     cursor="hand2")
-    drop.pack(fill="x", padx=20, pady=16)
+        def render():
+            cv.delete("all")
+            fill = ACCENT if primary else GLASS
+            if primary and state["hover"] and not state["disabled"]:
+                fill = ACCENT_HOVER
+            if state["disabled"]:
+                fill = "#6b5a33" if primary else GLASS
+            edge = ACCENT if primary else "#8a7f6d"
+            r = h // 2
+            cv.create_arc(1, 1, h - 1, h - 1, start=90, extent=180,
+                          fill=fill, outline=edge, width=1, style="pieslice")
+            cv.create_arc(width - h + 1, 1, width - 1, h - 1, start=270,
+                          extent=180, fill=fill, outline=edge, width=1, style="pieslice")
+            cv.create_rectangle(r, 2, width - r + 2, h - 2, fill=fill,
+                                outline="")
+            cv.create_line(r, 1, width - r, 1, fill=edge)
+            cv.create_line(r, h - 1, width - r, h - 1, fill=edge)
+            cv.create_text(width / 2, h / 2, text=text,
+                           font=F(14 if primary else 12, "bold"),
+                           fill=ACCENT_INK if primary else TEXT)
+        render()
+        cv.bind("<Enter>", lambda _e: (state.update(hover=True), render()))
+        cv.bind("<Leave>", lambda _e: (state.update(hover=False), render()))
+        cv.bind("<Button-1>",
+                lambda _e: None if state["disabled"] else command())
+        pills.append(state)
+        return cv
 
-    def draw_drop(_e=None):
-        drop.delete("all")
-        w, h = drop.winfo_width(), drop.winfo_height()
-        if w < 10:
-            return
-        drop.create_rectangle(2, 2, w - 2, h - 2, outline=FAINT,
-                              dash=(6, 4), width=1)
-        drop.create_text(w / 2, h / 2 - 14, text="⬇", font=F(18),
-                         fill=ACCENT)
-        drop.create_text(w / 2, h / 2 + 12, text="Click to choose your ISO",
-                         font=F(11, "bold"), fill=TEXT)
-        drop.create_text(w / 2, h / 2 + 30,
-                         text="decrypted .iso  •  resumable stages",
-                         font=F(9), fill=MUTED)
-    drop.bind("<Configure>", draw_drop)
+    # --- header --------------------------------------------------------
+    header = tk.Frame(root, bg="#0d0b13")
+    root.columnconfigure(0, weight=1)
+    root.rowconfigure(1, weight=1)
+    header.grid(row=0, column=0, sticky="ew", padx=42, pady=(26, 0))
+    logo = tk.Frame(header, bg="#0d0b13")
+    logo.pack(side="left")
+    tk.Label(logo, text="PS3", font=F(20, "bold"), fg=ACCENT,
+             bg="#0d0b13").pack(side="left")
+    tk.Label(logo, text="N A T I V E", font=(light, 20), fg=TEXT,
+             bg="#0d0b13").pack(side="left")
+    tk.Label(header, text="sign externally  •  no Apple ID inside",
+             font=F(9), fg=MUTED, bg="#0d0b13").pack(side="right", pady=8)
 
-    build_btn = tk.Button(card, text="▶   BUILD GAME FROM ISO",
-                          relief="flat", cursor="hand2", font=F(13, "bold"),
-                          bg=ACCENT, fg=ACCENT_INK,
-                          activebackground=ACCENT_HOVER,
-                          activeforeground=ACCENT_INK, pady=14)
-    build_btn.pack(fill="x", padx=20, pady=(0, 20))
-    hover(build_btn, ACCENT, ACCENT_HOVER)
-    buttons.append(build_btn)
+    # --- main row: hero left, pipeline+tools right --------------------
+    main = tk.Frame(root, bg="#17121a")
+    main.grid(row=1, column=0, sticky="nsew", padx=42, pady=(20, 0))
+    main.columnconfigure(0, weight=58)
+    main.columnconfigure(1, weight=42)
+    main.rowconfigure(0, weight=1)
 
-    # secondary actions
-    tk.Label(left, text="TOOLS", font=F(9, "bold"), fg=FAINT,
-             bg=BG).pack(anchor="w", pady=(20, 8))
-    secondary = []
-    for label, sub in [
-            ("Inspect PS3 ISO", "Verify title, files and hashes"),
-            ("Check tools", "Python, LLVM and Node readiness")]:
-        b = tk.Button(left, text=f"{label}\n{sub}", relief="flat",
-                      cursor="hand2", font=F(11, "bold"), bg=CARD, fg=TEXT,
-                      activebackground=CARD_HOVER, activeforeground=TEXT,
-                      anchor="w", justify="left", padx=16, pady=10)
-        b.pack(fill="x", pady=(0, 8))
-        hover(b, CARD, CARD_HOVER)
-        secondary.append(b)
-        buttons.append(b)
+    hero_holder, hero = glass_panel(main, GLASS)
+    hero_holder.grid(row=0, column=0, sticky="nsew", padx=(0, 22))
+    tk.Label(hero, text="PS3  →  NATIVE iOS ENGINE",
+             font=F(9, "bold"), fg=ACCENT, bg=GLASS).pack(
+        anchor="w", padx=38, pady=(26, 8))
+    tk.Label(hero, text="Your PS3 dump,", font=(light, 44), fg=TEXT,
+             bg=GLASS).pack(anchor="w", padx=38)
+    tk.Label(hero, text="native on iPhone.",
+             font=F(38, "bold", "italic"), fg=TEXT,
+             bg=GLASS).pack(anchor="w", padx=38)
+    tk.Label(hero, text="Recompiled ahead of time into a native ARM64 guest "
+                        "for iPhone. Quietly, exactly, no emulator, no JIT.",
+             font=F(13), fg="#cfc9bb", bg=GLASS, wraplength=500,
+             justify="left").pack(anchor="w", padx=38, pady=(16, 0))
+    meta = tk.Frame(hero, bg=GLASS)
+    meta.pack(anchor="w", padx=38, pady=(18, 20))
+    for chip_text in ("Exact profiles", "Bring your own dump", "iOS 17+"):
+        chip = tk.Label(meta, text=f"  {chip_text}  ", font=F(10),
+                        fg="#e8e2d2", bg=GLASS,
+                        highlightbackground="#6a6055",
+                        highlightthickness=1, padx=8, pady=5)
+        chip.pack(side="left", padx=(0, 10))
+    actions = tk.Frame(hero, bg=GLASS)
+    actions.pack(anchor="w", padx=38, pady=(0, 26))
+    build_pill = pill(actions, "▶  BUILD GAME", lambda: do_build_game(),
+                      primary=True, width=300)
+    build_pill.pack(side="left")
+    inspect_pill = pill(actions, "Inspect ISO",
+                        lambda: do_inspect_iso(), width=190)
+    inspect_pill.pack(side="left", padx=(14, 0))
 
-    tk.Label(left, text="No signing tool inside — external apps sign.\n"
-                        "Your dump never leaves this machine.",
-             font=F(9), fg=FAINT, bg=BG, justify="left").pack(
-        anchor="w", pady=(12, 0))
-
-    # stage tracker
-    track_card = tk.Frame(right, bg=CARD, highlightbackground=BORDER,
-                          highlightthickness=1)
-    track_card.pack(fill="x", pady=(0, 16))
-    tk.Label(track_card, text="BUILD PIPELINE", font=F(9, "bold"),
-             fg=ACCENT, bg=CARD).pack(anchor="w", padx=20, pady=(12, 0))
-    track = tk.Canvas(track_card, height=76, bg=CARD,
-                      highlightthickness=0)
-    track.pack(fill="x", padx=12, pady=(0, 8))
-
+    right = tk.Frame(main, bg="#17121a")
+    right.grid(row=0, column=1, sticky="nsew")
+    pipe_holder, pipe = glass_panel(right, GLASS_R)
+    pipe_holder.pack(fill="x")
+    tk.Label(pipe, text="B U I L D   P I P E L I N E", font=F(9, "bold"),
+             fg="#b8b0a0", bg=GLASS_R).pack(anchor="w", padx=30,
+                                            pady=(18, 8))
+    stage_rows = {}
     node_images: dict = {}
+    for i, stage in enumerate(STAGES):
+        row = tk.Frame(pipe, bg=GLASS_R)
+        row.pack(fill="x", padx=30, pady=1)
+        node_lbl = tk.Label(row, bg=GLASS_R, borderwidth=0)
+        node_lbl.pack(side="left")
+        name_lbl = tk.Label(row, text=STAGE_LABELS[stage], font=F(13),
+                            fg="#9d968a", bg=GLASS_R)
+        name_lbl.pack(side="left", padx=(14, 0))
+        stage_rows[stage] = (node_lbl, name_lbl)
+    tk.Frame(pipe, bg=GLASS_R, height=18).pack()
 
-    def draw_tracker(_e=None):
-        track.delete("all")
-        w = track.winfo_width()
-        if w < 10:
-            return
-        n = len(STAGES)
-        step = w / n
-        cy = 30
+    tools_holder, tools = glass_panel(right, GLASS_R)
+    tools_holder.pack(fill="x", pady=(16, 0))
+    tools_head = tk.Frame(tools, bg=GLASS_R)
+    tools_head.pack(fill="x", padx=30, pady=(16, 6))
+    tk.Label(tools_head, text="T O O L S", font=F(9, "bold"),
+             fg="#b8b0a0", bg=GLASS_R).pack(side="left")
+    check_lbl = tk.Label(tools_head, text="Check tools", font=F(10, "bold"),
+                         fg=ACCENT, bg=GLASS_R, cursor="hand2")
+    check_lbl.pack(side="right")
+    check_lbl.bind("<Button-1>",
+                   lambda _e: work(do_doctor, "Checking tools…"))
+    tool_rows = {}
+    for key in ("Python", "clang + ld64.lld", "Node"):
+        row = tk.Frame(tools, bg=GLASS_R)
+        row.pack(fill="x", padx=30, pady=3)
+        name = tk.Label(row, text=key, font=F(12), fg="#e8e2d2",
+                        bg=GLASS_R)
+        name.pack(side="left")
+        state_lbl = tk.Label(row, text="● ready", font=F(11), fg=GREEN,
+                             bg=GLASS_R)
+        state_lbl.pack(side="right")
+        tool_rows[key] = (name, state_lbl)
+    tk.Frame(tools, bg=GLASS_R, height=18).pack()
+
+    # --- log panel ------------------------------------------------------
+    log_holder, log_panel = glass_panel(root, GLASS_LOG)
+    log_holder.grid(row=2, column=0, sticky="ew", padx=42, pady=(22, 30))
+    log_head = tk.Frame(log_panel, bg=GLASS_LOG)
+    log_head.pack(fill="x", padx=30, pady=(18, 6))
+    tk.Label(log_head, text="L O G", font=F(9, "bold"), fg="#b8b0a0",
+             bg=GLASS_LOG).pack(side="left")
+    status_lbl = tk.Label(log_head, text="Ready", font=F(9), fg=MUTED,
+                          bg=GLASS_LOG)
+    status_lbl.pack(side="left", padx=14)
+    log = tk.Text(log_panel, bg=GLASS_LOG, fg="#c9d4ea",
+                  insertbackground=TEXT, font=(mono, 10), relief="flat",
+                  wrap="word", padx=30, pady=8, height=5,
+                  state="disabled")
+    log.pack(fill="both", expand=True, pady=(0, 14))
+    for tag, colour in [("blocked", AMBER), ("error", RED),
+                        ("success", GREEN), ("command", FAINT),
+                        ("stage", BLUE), ("info", "#c9d4ea")]:
+        log.tag_configure(tag, foreground=colour)
+
+    def draw_tracker():
         for i, stage in enumerate(STAGES):
-            cx = step * i + step / 2
             state = tracker.states[stage]
-            if i < n - 1:  # connector
-                done = state == "done"
-                track.create_line(cx + 18, cy, cx + step - 18, cy,
-                                  fill=ACCENT if done else BORDER,
-                                  width=2)
-            # Supersampled AA node image (canvas ovals are jagged).
             key = (state, i, pulse["on"])
             img = node_images.get(key)
             if img is None:
-                img = tk.PhotoImage(width=_NODE_SIZE, height=_NODE_SIZE)
-                img.put(render_node_rows(state, i, pulse["on"]))
-                node_images[key] = img  # keep ref: Tk images GC away
-            track.create_image(cx, cy, image=img)
-            track.create_text(cx, cy + 30, text=STAGE_LABELS[stage],
-                              font=F(9, "bold" if state in
-                                     ("active", "blocked") else "normal"),
-                              fill=TEXT if state != "pending" else FAINT)
-    track.bind("<Configure>", draw_tracker)
+                img = tk.PhotoImage(width=28, height=28)
+                img.put(render_node_rows(state, i, pulse["on"],
+                                         size=28, bg=GLASS_R))
+                node_images[key] = img
+            node_lbl, name_lbl = stage_rows[stage]
+            node_lbl.configure(image=img)
+            suffix = ""
+            if stage == "compile" and state == "active":
+                suffix = " — serial"
+            name_lbl.configure(
+                text=STAGE_LABELS[stage] + suffix,
+                font=F(13, "bold" if state in ("active", "blocked")
+                       else "normal"),
+                fg=TEXT if state in ("done", "active") else
+                RED if state == "blocked" else "#9d968a")
+    draw_tracker()
 
     def tick():
         pulse["on"] = not pulse["on"]
@@ -460,26 +576,25 @@ def gui() -> int:
         root.after(600, tick)
     root.after(600, tick)
 
-    # log panel
-    log_card = tk.Frame(right, bg=CARD, highlightbackground=BORDER,
-                        highlightthickness=1)
-    log_card.pack(fill="both", expand=True)
-    log_head = tk.Frame(log_card, bg=CARD)
-    log_head.pack(fill="x", padx=20, pady=(12, 8))
-    tk.Label(log_head, text="LOG", font=F(9, "bold"), fg=ACCENT,
-             bg=CARD).pack(side="left")
-    status_lbl = tk.Label(log_head, text="Ready", font=F(9), fg=MUTED,
-                          bg=CARD)
-    status_lbl.pack(side="left", padx=12)
-
-    log = tk.Text(log_card, bg=BG2, fg=TEXT, insertbackground=TEXT,
-                  font=(mono, 10), relief="flat", wrap="word",
-                  padx=16, pady=12, state="disabled")
-    log.pack(fill="both", expand=True, padx=1, pady=(0, 1))
-    for tag, colour in [("blocked", AMBER), ("error", RED),
-                        ("success", GREEN), ("command", FAINT),
-                        ("stage", BLUE), ("info", TEXT)]:
-        log.tag_configure(tag, foreground=colour)
+    def refresh_status():
+        rows = {name: (ok, detail)
+                for name, ok, detail in tool_status()}
+        py_ok, py_detail = rows["Python"]
+        tool_rows["Python"][0].configure(text=f"Python {py_detail}")
+        tool_rows["Python"][1].configure(
+            text="● ready" if py_ok else "○ missing",
+            fg=GREEN if py_ok else RED)
+        llvm_ok = rows["clang"][0] and rows["lld"][0]
+        tool_rows["clang + ld64.lld"][1].configure(
+            text="● ready" if llvm_ok else "○ missing",
+            fg=GREEN if llvm_ok else RED)
+        node_ok, node_detail = rows["Node"]
+        tool_rows["Node"][0].configure(
+            text=f"Node {node_detail}" if node_ok else "Node")
+        tool_rows["Node"][1].configure(
+            text="● ready" if node_ok else "○ missing",
+            fg=GREEN if node_ok else RED)
+    refresh_status()
 
     def say(msg: str) -> None:
         def append():
@@ -511,40 +626,20 @@ def gui() -> int:
         log.delete("1.0", "end")
         log.configure(state="disabled")
 
-    for label, fn in [("Export log", export_log), ("Copy log", copy_log), ("Clear", clear_log)]:
-        b = tk.Button(log_head, text=label, command=fn, relief="flat",
-                      cursor="hand2", font=F(9, "bold"), bg=BG2, fg=MUTED,
-                      activebackground=CARD_HOVER, activeforeground=TEXT,
-                      padx=12, pady=4)
-        b.pack(side="right", padx=(8, 0))
-        hover(b, BG2, CARD_HOVER)
-
-    # status bar
-    bar = tk.Frame(root, bg=BG2, highlightbackground=BORDER,
-                   highlightthickness=1)
-    # Pack order matters: expanding body was packed first and would
-    # squeeze the status bar off-screen, so re-pack body after bar.
-    body.pack_forget()
-    bar.pack(fill="x", side="bottom")
-    body.pack(fill="both", expand=True, padx=32, pady=16)
-    status_items = []
-    for name, ok, detail in tool_status():
-        item = tk.Label(bar, text=f"{'●' if ok else '○'}  {name} {detail}",
-                        font=F(9, "bold"), fg=GREEN if ok else RED, bg=BG2)
-        item.pack(side="left", padx=(16, 0), pady=8)
-        status_items.append(item)
-    tk.Label(bar, text="external signing  •  no Apple ID handling",
-             font=F(9), fg=FAINT, bg=BG2).pack(side="right", padx=16)
-
-    def refresh_status():
-        for item, (name, ok, detail) in zip(status_items, tool_status()):
-            item.configure(text=f"{'●' if ok else '○'}  {name} {detail}",
-                           fg=GREEN if ok else RED)
+    for label, fn in [("Clear", clear_log), ("Copy log", copy_log),
+                      ("Export log", export_log)]:
+        b = tk.Label(log_head, text=label, font=F(10, "bold"),
+                     fg=ACCENT if label == "Export log" else MUTED,
+                     bg=GLASS_LOG, cursor="hand2")
+        b.pack(side="right", padx=(18, 0))
+        b.bind("<Button-1>", lambda _e, f=fn: f())
 
     # --- work plumbing (busy-lock preserved) ---------------------------
     def set_busy(on: bool, label: str = "Ready"):
-        for b in buttons:
-            b.configure(state="disabled" if on else "normal")
+        for state in pills:
+            state["disabled"] = on
+        build_pill.event_generate("<Leave>")
+        inspect_pill.event_generate("<Leave>")
         status_lbl.configure(text=label)
 
     def work(fn, label="Working…") -> None:
@@ -604,15 +699,9 @@ def gui() -> int:
             say("Sign/install with your external signing app — see INSTALL.txt.")
         work(run, "Building game…")
 
-    build_btn.configure(command=do_build_game)
-    drop.bind("<Button-1>", lambda _e: do_build_game())
-    secondary[0].configure(command=do_inspect_iso)
-    secondary[1].configure(command=lambda: work(do_doctor, "Checking tools…"))
-
     say("Welcome. Build game from ISO runs inspect → extract → verify → "
         "decrypt → lift → compile → package (resumable).")
-    say("Supported proof title: Bakugan BLES00758 (Europe). "
-        "Bring your own dump.")
+    say("Supported profiles: see profiles/. Bring your own dump.")
     root.mainloop()
     return 0
 

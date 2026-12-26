@@ -122,3 +122,12 @@ class NodeRenderTests(unittest.TestCase):
         for state in ("pending", "active", "done", "blocked"):
             rows = app.render_node_rows(state, 3, pulse_on=False)
             self.assertEqual(len(rows), app._NODE_SIZE)
+
+
+class BackgroundTests(unittest.TestCase):
+    def test_gradient_rows_shape_and_glow(self):
+        rows = app.background_rows(60, 40)
+        self.assertEqual((len(rows), len(rows[0])), (40, 60))
+        # gold glow top-right brighter/warmer than top-left corner
+        self.assertGreater(app._rgb(rows[0][-1])[0],
+                           app._rgb(rows[0][0])[0])
