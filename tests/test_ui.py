@@ -131,3 +131,30 @@ class BackgroundTests(unittest.TestCase):
         # gold glow top-right brighter/warmer than top-left corner
         self.assertGreater(app._rgb(rows[0][-1])[0],
                            app._rgb(rows[0][0])[0])
+
+
+class SceneTests(unittest.TestCase):
+    def test_glow_shows_through_right_panel(self):
+        # pipeline panel (over gold glow) much warmer than hero panel
+        hero = app.scene_colour(200, 200)
+        pipe = app.scene_colour(1050, 200)
+        self.assertGreater(pipe[0], hero[0] + 30)
+
+    def test_log_panel_near_uniform(self):
+        left = app.scene_colour(200, 640)
+        right = app.scene_colour(1100, 640)
+        self.assertLess(abs(left[0] - right[0]), 16)
+
+    def test_scene_rows_and_ppm_shape(self):
+        rows = app.scene_rows(64, 40)
+        self.assertEqual((len(rows), len(rows[0])), (40, 64))
+        ppm = app.scene_ppm(64, 40)
+        self.assertTrue(ppm.startswith(b"P6\n64 40\n255\n"))
+        self.assertEqual(len(ppm), len(b"P6\n64 40\n255\n") + 64 * 40 * 3)
+
+    def test_pill_rows_aa(self):
+        rows = app.pill_rows(80, 38, None, "#8a7f6d",
+                             lambda x, y: (20, 18, 22))
+        self.assertEqual((len(rows), len(rows[0])), (38, 80))
+        flat = {c for row in rows for c in row}
+        self.assertGreater(len(flat), 4)  # AA edge blends
