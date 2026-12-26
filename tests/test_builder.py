@@ -161,6 +161,10 @@ class LiftTests(unittest.TestCase):
                 "gen_hle_nids.py": "import pathlib,sys; pathlib.Path(sys.argv[sys.argv.index('--out')+1]).write_text('// nids')",
                 "extract_spu_images.py": "import pathlib,sys; out=pathlib.Path(sys.argv[sys.argv.index('-o')+1]); (out/'spu_0000.elf').write_bytes(b'\\x7fELF')",
                 "build_spu_workloads.py": "import pathlib,sys; pathlib.Path(sys.argv[sys.argv.index('--out')+1]).write_text('// spu')",
+                "extract_jobmods.py": "# fake",
+                "lift_jobmods.py": "# fake",
+                "spu_lifter.py": "# fake",
+                "wrap_spu_elf.py": "# fake",
             }
             for name, body in scripts.items():
                 (tools / name).write_text(body)
@@ -177,3 +181,35 @@ class LiftTests(unittest.TestCase):
             self.assertEqual(manifest["ppuChunks"], ["ppu_recomp_000.cpp"])
             self.assertEqual(manifest["spuImages"], ["spu_0000.elf"])
             self.assertTrue(manifest["privateGuestCode"])
+
+
+class MultiExtentIsoTests(unittest.TestCase):
+    def test_multi_extent_file_concatenates_in_record_order(self):
+        # Bakugan D00.ARC: two ISO9660 extents, first flagged 0x80.
+        # Old extractor kept only the last extent (817 MB of 1.89 GB).
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            iso = tmp_path / "game.iso"
+            image = bytearray(40 * 2048)
+            pvd = bytearray(2048)
+            pvd[0] = 1
+            pvd[1:6] = b"CD001"
+            pvd[156:190] = _record(b"\x00", 20, 2048, True).ljust(34, b"\x00")
+            image[16 * 2048:17 * 2048] = pvd
+            image[20 * 2048:20 * 2048 + 40] = _record(b"PS3_GAME", 21, 2048, True)
+            image[21 * 2048:21 * 2048 + 44] = _record(b"USRDIR", 22, 2048, True)
+            first = bytearray(_record(b"D00.ARC;1", 24, 5, False))
+            first[25] = 0x80  # multi-extent: more extents follow
+            records = bytes(first) + _record(b"D00.ARC;1", 25, 4, False)
+            image[22 * 2048:22 * 2048 + len(records)] = records
+            image[24 * 2048:24 * 2048 + 5] = b"FIRST"
+            image[25 * 2048:25 * 2048 + 4] = b"LAST"
+            iso.write_bytes(image)
+            out = tmp_path / "extracted"
+            result = subprocess.run(
+                [sys.executable, str(BUILDER), "extract-iso",
+                 "--iso", str(iso), "--out", str(out)],
+                check=False, capture_output=True, text=True)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            arc = out / "PS3_GAME" / "USRDIR" / "D00.ARC"
+            self.assertEqual(arc.read_bytes(), b"FIRSTLAST")

@@ -107,7 +107,7 @@ def _iso_directory_records(handle, extent: int, size: int):
         raw_name = record[33:33 + name_length]
         if raw_name not in (b'\x00', b'\x01'):
             name = raw_name.decode('ascii', errors='ignore').split(';', 1)[0]
-            yield name, child_extent, child_size, bool(flags & 2)
+            yield name, child_extent, child_size, bool(flags & 2), bool(flags & 0x80)
         offset += length
 
 
@@ -124,12 +124,18 @@ def inspect_iso(path: Path) -> dict:
         root_size = struct.unpack_from('<I', root, 10)[0]
 
         def walk(extent, size, prefix=''):
-            for name, child_extent, child_size, is_dir in _iso_directory_records(handle, extent, size):
+            for name, child_extent, child_size, is_dir, _multi in _iso_directory_records(handle, extent, size):
                 child_path = f'{prefix}{name}'
                 if is_dir:
                     walk(child_extent, child_size, child_path + '/')
                 else:
-                    files[child_path] = {'extent': child_extent, 'size': child_size}
+                    # ISO9660 multi-extent files (>~1 GiB, e.g. Bakugan
+                    # D00.ARC) repeat the name per extent; concatenate
+                    # in record order instead of overwriting.
+                    entry = files.setdefault(child_path,
+                                             {'extents': [], 'size': 0})
+                    entry['extents'].append((child_extent, child_size))
+                    entry['size'] += child_size
 
         walk(root_extent, root_size)
         result = {'iso': str(path), 'isoSize': path.stat().st_size, 'fileCount': len(files), 'files': {}}
@@ -138,18 +144,19 @@ def inspect_iso(path: Path) -> dict:
             if not entry:
                 result['files'][wanted] = {'present': False}
                 continue
-            handle.seek(entry['extent'] * 2048)
-            remaining = entry['size']
             digest = hashlib.sha256()
             title_found = False
-            while remaining:
-                chunk = handle.read(min(1024 * 1024, remaining))
-                if not chunk:
-                    break
-                digest.update(chunk)
-                if b'BLES00758' in chunk:
-                    title_found = True
-                remaining -= len(chunk)
+            for extent, extent_size in entry['extents']:
+                handle.seek(extent * 2048)
+                remaining = extent_size
+                while remaining:
+                    chunk = handle.read(min(1024 * 1024, remaining))
+                    if not chunk:
+                        break
+                    digest.update(chunk)
+                    if b'BLES00758' in chunk:
+                        title_found = True
+                    remaining -= len(chunk)
             result['files'][wanted] = {
                 'present': True,
                 'size': entry['size'],
@@ -181,14 +188,23 @@ def _iso_files(handle):
     root = pvd[156:190]
     files = {}
     def walk(extent, size, prefix=''):
-        for name, child_extent, child_size, is_dir in _iso_directory_records(handle, extent, size):
+        for name, child_extent, child_size, is_dir, _multi in _iso_directory_records(handle, extent, size):
             child_path = f'{prefix}{name}'
             if is_dir:
                 walk(child_extent, child_size, child_path + '/')
             else:
-                files[child_path] = {'extent': child_extent, 'size': child_size}
+                entry = files.setdefault(child_path,
+                                         {'extents': [], 'size': 0})
+                entry['extents'].append((child_extent, child_size))
+                entry['size'] += child_size
     walk(struct.unpack_from('<I', root, 2)[0], struct.unpack_from('<I', root, 10)[0])
     return files
+
+
+def iso_file_sizes(path: Path) -> dict:
+    """{path: total size} with multi-extent files summed."""
+    with path.open('rb') as handle:
+        return {rel: e['size'] for rel, e in _iso_files(handle).items()}
 
 
 def extract_iso(path: Path, out_dir: Path) -> dict:
@@ -210,15 +226,16 @@ def extract_iso(path: Path, out_dir: Path) -> dict:
             if dest.is_file() and dest.stat().st_size == entry['size']:
                 skipped += 1
             else:
-                handle.seek(entry['extent'] * 2048)
-                remaining = entry['size']
                 with dest.open('wb') as out:
-                    while remaining:
-                        chunk = handle.read(min(1024 * 1024, remaining))
-                        if not chunk:
-                            raise ValueError(f'truncated ISO file: {rel}')
-                        out.write(chunk)
-                        remaining -= len(chunk)
+                    for extent, extent_size in entry['extents']:
+                        handle.seek(extent * 2048)
+                        remaining = extent_size
+                        while remaining:
+                            chunk = handle.read(min(1024 * 1024, remaining))
+                            if not chunk:
+                                raise ValueError(f'truncated ISO file: {rel}')
+                            out.write(chunk)
+                            remaining -= len(chunk)
                 extracted += 1
             total_bytes += entry['size']
             if Path(rel).suffix.upper() in ('.BIN', '.SELF', '.SPRX', '.PRX', '.ELF'):
@@ -278,7 +295,9 @@ def lift_game(ps3recomp: Path, elf: Path, title_id: str, out: Path,
     """
     tools = Path(ps3recomp) / 'tools'
     required = ['ppu_loader.py', 'ppu_lifter.py', 'gen_hle_nids.py',
-                'extract_spu_images.py', 'build_spu_workloads.py']
+                'extract_spu_images.py', 'build_spu_workloads.py',
+                'extract_jobmods.py', 'lift_jobmods.py',
+                'spu_lifter.py', 'wrap_spu_elf.py']
     missing = [name for name in required if not (tools / name).is_file()]
     if missing:
         raise RuntimeError(

@@ -65,6 +65,10 @@ def make_fake_ps3recomp(root: Path) -> Path:
         "gen_hle_nids.py": "import pathlib,sys; pathlib.Path(sys.argv[sys.argv.index('--out')+1]).write_text('extern \"C\" int hle_nids(){return 0;}')",
         "extract_spu_images.py": "import pathlib,sys; out=pathlib.Path(sys.argv[sys.argv.index('-o')+1]); (out/'spu_0000.elf').write_bytes(b'\\x7fELF')",
         "build_spu_workloads.py": "import pathlib,sys; pathlib.Path(sys.argv[sys.argv.index('--out')+1]).write_text('int spu_workloads(){return 0;}')",
+        "extract_jobmods.py": "# fake",
+        "lift_jobmods.py": "# fake",
+        "spu_lifter.py": "# fake",
+        "wrap_spu_elf.py": "# fake",
     }
     for name, body in scripts.items():
         (tools / name).write_text(body)

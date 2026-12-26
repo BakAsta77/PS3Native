@@ -36,11 +36,14 @@ for _p in (APP_DIR, ROOT / "builder"):
 import guest_build  # noqa: E402
 import png_icon  # noqa: E402
 import runtime_link  # noqa: E402
+import spu_overlays  # noqa: E402
 from cancel import BuildCancelled, CancelToken  # noqa: E402,F401
 import ps3native_builder as builder  # noqa: E402
 
 LIFT_TOOLS = ["ppu_loader.py", "ppu_lifter.py", "gen_hle_nids.py",
-              "extract_spu_images.py", "build_spu_workloads.py"]
+              "extract_spu_images.py", "build_spu_workloads.py",
+              "extract_jobmods.py", "lift_jobmods.py",
+              "spu_lifter.py", "wrap_spu_elf.py"]
 
 
 def _is_elf(path: Path) -> bool:
@@ -412,6 +415,7 @@ void lv2_init_syscalls(void);
 int ppu_run(uint32_t entry_opd, uint32_t stack_top);
 void cellGame_init_from_paramsfo(const char *sfo_path);
 void __SPU_REGISTER__(void);
+void __JOBMODS_REGISTER__(void);
 /* Frame clock (libs/video/cellGcmSys.c): ticks mark vblank/flip
  * pending; guest threads deliver handlers via ppu_gcm_pump. */
 void cellGcmTickVBlank(void);
@@ -733,9 +737,15 @@ int ps3native_guest_entry(void) {
         setenv("GCM_HANDLER_THREAD", "1", 1);
         /* Bakugan iOS proven present knobs: accumulate full frame
          * before present, full-frame FIFO pacing, 720p internal. */
-        setenv("RSX_ACCUM_FRAME", "1", 1);
-        setenv("GCM_FULL_FRAMES", "1", 1);
-        setenv("PS3_INTERNAL", "720", 1);
+        /* Upstream Bakugan boot parity (main.m): language + fps cap
+         * the title's stream/state machine expects.  Dead knobs
+         * RSX_ACCUM_FRAME/GCM_FULL_FRAMES/PS3_INTERNAL removed:
+         * audit showed only the excluded D3D12 backend reads them,
+         * our software present backend never did. */
+        setenv("PS3_LANG", "en", 1);
+        setenv("PS3_FPS_CAP", "30", 1);
+        setenv("GCM_FLIPCB_ONTICK", "1", 1);
+        setenv("SPU_OVL_DIAG", "1", 1);
         ps3n_log("env SPU_INTERP_UNLIFTED=1 GCM_HANDLER_THREAD=1 "
                  "(set before registration)");
         g_ps3_guest_caller = ps3native_guest_caller;
@@ -805,6 +815,7 @@ int ps3native_guest_entry(void) {
         ppu_fs_register();
         lv2_init_syscalls();
         __SPU_REGISTER__();
+        __JOBMODS_REGISTER__();
         s_init_done = 1;
         ps3n_log("init OK: vm+HLE+lv2+SPU registered");
     }
@@ -833,7 +844,9 @@ int ps3native_guest_entry(void) {
     return 0;
 }
 const char *ps3native_guest_name(void) { return "PS3Native guest"; }
-""".replace("__SPU_REGISTER__", spu_register)
+""".replace("__SPU_REGISTER__", spu_register).replace(
+        "__JOBMODS_REGISTER__",
+        f"ps3native_{title_id.lower()}_jobmods_register_all")
 
 
 ENTRY_SHIM = entry_shim()
@@ -1026,9 +1039,21 @@ def build_game(iso: Path, profile_path: Path, work_dir: Path,
 
     check_cancel()
     # --- extract -----------------------------------------------------
+    stale = []
     if state.has("extract") and (extracted / "PS3_GAME").is_dir():
+        # A truncated multi-extent file (old extractor kept only the
+        # last ISO9660 extent of D00.ARC) must re-extract, not skip.
+        for rel, size in builder.iso_file_sizes(iso).items():
+            dest = extracted.joinpath(*Path(rel).parts)
+            if not dest.is_file() or dest.stat().st_size != size:
+                stale.append(rel)
+    if state.has("extract") and (extracted / "PS3_GAME").is_dir() \
+            and not stale:
         log("[extract] already done, skipping")
     else:
+        if stale:
+            log(f"[extract] re-extracting, {len(stale)} file(s) "
+                f"missing/truncated (e.g. {stale[0]})")
         log("[extract] extracting ISO (your ISO is not modified)…")
         report = builder.extract_iso(iso, extracted)
         log(f"[extract] {report['fileCount']} files, "
@@ -1117,6 +1142,24 @@ def build_game(iso: Path, profile_path: Path, work_dir: Path,
         log(f"[lift] {len(sources)} guest source file(s)")
 
     check_cancel()
+    # --- SPU audio/job overlays (runtime-streamed SPU code) ----------
+    # Separate fingerprint: existing lifts gain overlays without a
+    # full PPU/SPU relift; only overlay TUs + registry compile.
+    overlay_fp = spu_overlays.overlay_fingerprint(
+        elf, usrdir, find_ps3recomp(ps3recomp))
+    if state.done.get("spu-overlays", {}).get("fingerprint") == overlay_fp \
+            and (spu_dir / spu_overlays.REGISTRY_NAME).is_file():
+        overlay_info = state.done["spu-overlays"]
+        log("[lift:spu-overlays] already done, skipping")
+    else:
+        overlay_info = spu_overlays.lift_overlays(
+            find_ps3recomp(ps3recomp), elf, usrdir, lift_dir,
+            title_id, log=log, cancel_token=cancel_token)
+        state.mark("spu-overlays",
+                   {**overlay_info, "fingerprint": overlay_fp})
+    sources = _guest_sources(recompiled, spu_dir, lift_dir, title_id) \
+        + [s for s in spu_overlays.overlay_sources(lift_dir)
+           if s.name != spu_overlays.REGISTRY_NAME]
     # --- compile guest (parallel, cached) ---------------------------
     output.mkdir(parents=True, exist_ok=True)
     guest = output / "guest.dylib"
@@ -1148,6 +1191,10 @@ def build_game(iso: Path, profile_path: Path, work_dir: Path,
     if halt.is_file():
         src_fingerprint += "|halt:" + hashlib.sha256(
             halt.read_bytes()).hexdigest()
+    registry = spu_dir / spu_overlays.REGISTRY_NAME
+    if registry.is_file():
+        src_fingerprint += "|overlays:" + hashlib.sha256(
+            registry.read_bytes()).hexdigest()
     if state.has("compile") and guest.is_file() \
             and guest.stat().st_mtime >= newest_src \
             and state.done.get("compile", {}).get("sources") == src_fingerprint:
@@ -1230,6 +1277,8 @@ def build_game(iso: Path, profile_path: Path, work_dir: Path,
         "guestDylib": "guest.dylib",
         "guestBytes": guest.stat().st_size,
         "guestSha256": builder.sha256_file(guest),
+        "spuOverlays": {"modules": overlay_info.get("modules", 0),
+                        "source": overlay_info.get("source", "none")},
         "data": "data/",
         "signing": "external app (Impactor/Sideloadly/AltStore/ESign); "
                    "PS3Native never signs",
