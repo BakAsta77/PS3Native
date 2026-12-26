@@ -426,6 +426,9 @@ void ps3native_present_frame(void);
 /* Present diagnostics (app/guest_present.c, always linked): frames
  * published with new pixels + backend draw calls, for heartbeat. */
 uint64_t ps3native_guest_presented(void);
+uint64_t ps3native_guest_clears(void);
+uint64_t ps3native_guest_blits(void);
+uint64_t ps3native_guest_nonzero(void);
 uint64_t ps3native_guest_draws(void);
 unsigned cellGcm_flip_request_count(void);
 /* Watchdog breadcrumbs (runtime/ppu/ppu_hle.cpp). */
@@ -649,12 +652,15 @@ static void *ps3n_watchdog(void *arg) {
         if (ctx) { cia = (uint32_t)ctx->cia; lr = (uint32_t)ctx->lr; }
         unsigned flips = cellGcm_flip_request_count();
         printf("[ps3native] heartbeat t=%llus flips=%u (+%u) "
-               "presented=%llu draws=%llu "
+               "presented=%llu draws=%llu clears=%llu blits=%llu nonzero=%llu "
                "lastHLE=0x%08X %s inflight=%d%s%s cia=0x%08X lr=0x%08X\n",
                (unsigned long long)((ps3n_now_ms() - s_boot_ms) / 1000),
                flips, flips - last_flips,
                (unsigned long long)ps3native_guest_presented(),
                (unsigned long long)ps3native_guest_draws(),
+               (unsigned long long)ps3native_guest_clears(),
+               (unsigned long long)ps3native_guest_blits(),
+               (unsigned long long)ps3native_guest_nonzero(),
                g_last_hle_nid,
                g_last_hle_name ? g_last_hle_name : "", inflight,
                inflight ? " in " : "", in_name, cia, lr);
@@ -725,6 +731,11 @@ int ps3native_guest_entry(void) {
          * delivered on a dedicated interrupt thread. */
         setenv("SPU_INTERP_UNLIFTED", "1", 1);
         setenv("GCM_HANDLER_THREAD", "1", 1);
+        /* Bakugan iOS proven present knobs: accumulate full frame
+         * before present, full-frame FIFO pacing, 720p internal. */
+        setenv("RSX_ACCUM_FRAME", "1", 1);
+        setenv("GCM_FULL_FRAMES", "1", 1);
+        setenv("PS3_INTERNAL", "720", 1);
         ps3n_log("env SPU_INTERP_UNLIFTED=1 GCM_HANDLER_THREAD=1 "
                  "(set before registration)");
         g_ps3_guest_caller = ps3native_guest_caller;

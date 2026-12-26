@@ -47,7 +47,12 @@ struct ContentView: View {
             requestLandscape()
             gameInfo.refresh()
         }
-        .onChange(of: showingGame) { _, _ in
+        .onChange(of: showingGame) { _, showing in
+            if showing {
+                PerfStats.shared.start(guest: guest)
+            } else {
+                PerfStats.shared.stop()
+            }
             // Both directions want landscape: fullscreen game, and
             // the two-column launcher it returns to.
             requestLandscape()
@@ -294,12 +299,23 @@ struct ContentView: View {
                 toggleRow(
                     title: "HD Textures",
                     isOn: $settingsStore.settings.hdTextures)
+                separator
+                toggleRow(
+                    title: "Performance Overlay",
+                    isOn: $settingsStore.settings.showPerfOverlay)
             }
             .background(rowBackground,
                         in: RoundedRectangle(cornerRadius: 12,
                                              style: .continuous))
             .clipShape(RoundedRectangle(cornerRadius: 12,
                                         style: .continuous))
+
+            Text("Overlay shows FPS, CPU % (of one core) and GPU "
+                 + "present time in ms. iOS exposes no GPU "
+                 + "utilization counter, so GPU ms is the measured "
+                 + "Metal blit time, not silicon load.")
+                .font(.footnote)
+                .foregroundStyle(valueGrey)
 
             if let error = settingsStore.configWriteError {
                 Label("Could not write settings file: \(error)",
@@ -411,13 +427,27 @@ struct ContentView: View {
 
             if guest.status == .running,
                settingsStore.settings.controlMode == .touch {
-                TouchHUDView(bridge: guest.bridge)
+                TouchHUDView(bridge: guest.bridge,
+                             accent: gameInfo.info.accentColor)
                     .ignoresSafeArea()
+            }
+
+            // FPS/CPU/GPU pill, top centre (HUD A), between
+            // SELECT/START (left of centre) and the gear (right).
+            if guest.status == .running,
+               settingsStore.settings.showPerfOverlay {
+                VStack {
+                    PerfOverlayView()
+                        .padding(.top, 10)
+                    Spacer()
+                }
             }
 
             // Exit/settings, top corner, above the HUD. Returning
             // to the launcher does NOT stop the guest: it keeps
             // running and Play becomes Resume.
+            // Gear top-centre, right of SELECT/START, clear of
+            // the R2/R1 pill column in the top-right corner.
             VStack {
                 HStack {
                     Spacer()
@@ -429,11 +459,21 @@ struct ContentView: View {
                         }
                     } label: {
                         Image(systemName: "gearshape.fill")
-                            .font(.system(size: 18, weight: .semibold))
+                            .font(.system(size: 24, weight: .semibold))
                             .foregroundStyle(.white)
-                            .frame(width: 44, height: 44)
-                            .background(Color.black.opacity(0.5),
-                                        in: Circle())
+                            .frame(width: 58, height: 58)
+                            .background {
+                                Circle().fill(Color.white.opacity(0.10))
+                                Circle().stroke(
+                                    LinearGradient(
+                                        colors: [.white.opacity(0.55),
+                                                 .white.opacity(0.12)],
+                                        startPoint: .top,
+                                        endPoint: .bottom),
+                                    lineWidth: 1)
+                            }
+                            .shadow(color: .black.opacity(0.35),
+                                    radius: 6, y: 2)
                             .contentShape(Circle())
                     }
                     .buttonStyle(.plain)
@@ -442,8 +482,8 @@ struct ContentView: View {
                 }
                 Spacer()
             }
-            .padding(.top, 10)
-            .padding(.trailing, 12)
+            .padding(.top, 8)
+            .padding(.trailing, 210)
 
             // Small boot-status pill, bottom centre, clear of the
             // sticks. GuestLoader publishes bootStatusText while

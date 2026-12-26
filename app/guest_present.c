@@ -48,6 +48,9 @@ uint32_t ps3native_guest_frame_height(void) { return 0; }
 uint64_t ps3native_guest_frame_counter(void) { return 0; }
 uint64_t ps3native_guest_presented(void) { return 0; }
 uint64_t ps3native_guest_draws(void) { return 0; }
+uint64_t ps3native_guest_clears(void) { return 0; }
+uint64_t ps3native_guest_blits(void) { return 0; }
+uint64_t ps3native_guest_nonzero(void) { return 0; }
 #else
 
 #include <stdatomic.h>
@@ -58,6 +61,11 @@ uint64_t ps3native_guest_draws(void) { return 0; }
 #include "rsx_commands.h"
 #include "rsx_texture_layout.h"
 #include "rsx_vertex_fetch.h"
+
+/* cellGcmSys display-buffer registry (upstream): current flip's
+ * scanout in RSX local memory.  NV3089 blits / CPU rendering land
+ * there, never in this backend's framebuffer. */
+int cellGcm_current_scanout(u32 *offset, u32 *pitch, u32 *width, u32 *height);
 
 /* ------------------------------------------------------------------ */
 /* State                                                               */
@@ -95,7 +103,11 @@ typedef struct {
     /* frames = published-with-new-pixels (waiting frame included);
      * read cross-thread by shell/heartbeat via the getters below. */
     atomic_ullong frames, draws;
+    atomic_ullong clears_a, blits_a, nonzero_a;
     u64 clears, textured_draws, dropped_draws;
+    u64 draws_since_publish, clears_since_publish;
+    u64 scanout_copies, scanout_checksum;
+    int force_identity;
     u64 pixels_this_frame;
     TexEntry tex[TEX_CACHE_ENTRIES];
     u64 tex_clock;
@@ -431,13 +443,14 @@ static int make_vertex(const rsx_state *st, u32 vi, Vertex *out)
      * rows 0..3, identity when all zero. */
     float m[4][4];
     int nonzero = 0;
+    if (s_p.force_identity) nonzero = -1;
     for (int r = 0; r < 4; r++)
         for (int c = 0; c < 4; c++) {
             m[r][c] = st->vertex_constants[r][c];
             if (m[r][c] != 0.0f) nonzero = 1;
         }
     float clip[4];
-    if (nonzero) {
+    if (nonzero > 0) {
         for (int r = 0; r < 4; r++)
             clip[r] = m[r][0] * pos[0] + m[r][1] * pos[1] +
                       m[r][2] * pos[2] + m[r][3] * pos[3];
@@ -477,6 +490,7 @@ static int make_vertex(const rsx_state *st, u32 vi, Vertex *out)
     return 1;
 }
 
+static void mirror_pixel(const rsx_state *st, long x, long y, u32 argb);
 static void plot_pixel(const rsx_state *st, const TexEntry *tex,
                        long x, long y, float z,
                        float r, float g, float b, float a,
@@ -502,6 +516,13 @@ static void plot_pixel(const rsx_state *st, const TexEntry *tex,
     }
 
     float sr = r, sg = g, sb = b, sa = a;
+    if (tex && sr == 0.0f && sg == 0.0f && sb == 0.0f) {
+        /* Attr3 reset value is (0,0,0,1): titles whose FP computes
+         * colour from texture/lighting never set it.  Multiplying
+         * texture by black = black screen; treat as white. */
+        sr = sg = sb = 1.0f;
+        if (sa == 0.0f) sa = 1.0f;
+    }
     if (tex) {
         /* Nearest, wrapping: menus/video land inside [0,1) anyway. */
         long tx = (long)(u * (float)tex->tex_w);
@@ -565,6 +586,30 @@ static void plot_pixel(const rsx_state *st, const TexEntry *tex,
     if (mask & 0x00000001u) out = (out & ~0x000000FFu) | (u32)to_u8(ob);
     if (mask & 0x01000000u) out = (out & ~0xFF000000u) | ((u32)to_u8(oa) << 24);
     s_p.fb[s_p.back][idx] = out;
+    mirror_pixel(st, x, y, out);
+}
+
+/* Mirror one plotted pixel into the guest render surface so a
+ * later NV3089 blit to the display buffer (and render-to-texture
+ * sampling) sees our draws -- upstream CPU blit copies guest
+ * memory, which otherwise stays black.  Guest pixels are A,R,G,B
+ * bytes (big-endian ARGB).  Bounds-checked; no-op without a sane
+ * surface. */
+static void mirror_pixel(const rsx_state *st, long x, long y, u32 argb)
+{
+    if (!vm_base || !st->surface_color_offset[0]) return;
+    u32 pitch = st->surface_color_pitch[0];
+    u32 cw = st->surface_clip_w, ch = st->surface_clip_h;
+    if (!cw || !ch || cw > 4096u || ch > 4096u) return;
+    if (pitch < cw * 4u || pitch > 32768u) return;
+    long gx = x * (long)cw / (long)s_p.width;
+    long gy = y * (long)ch / (long)s_p.height;
+    if (gx < 0 || gy < 0 || gx >= (long)cw || gy >= (long)ch) return;
+    u32 ea = cellGcmResolveLocated(1, st->surface_color_offset[0]);
+    if (ea >= 0xE0000000u) return;
+    u8 *d = vm_base + ea + (size_t)gy * pitch + (size_t)gx * 4u;
+    d[0] = (u8)(argb >> 24); d[1] = (u8)(argb >> 16);
+    d[2] = (u8)(argb >> 8);  d[3] = (u8)argb;
 }
 
 static void fill_triangle(const rsx_state *st, const TexEntry *tex,
@@ -675,7 +720,7 @@ static u32 resolve_indexed(const rsx_state *st, u32 seq, u32 base)
                            ((u32)p[2] << 8) | p[3]);
 }
 
-static void draw_stream(u32 prim, u32 base, u32 count, IndexFn resolve)
+static void draw_stream_inner(u32 prim, u32 base, u32 count, IndexFn resolve)
 {
     const rsx_state *st = s_p.state;
     if (!st || !s_p.fb[s_p.back] || count == 0) return;
@@ -688,6 +733,7 @@ static void draw_stream(u32 prim, u32 base, u32 count, IndexFn resolve)
     const TexEntry *tex = st->vertex_attribs[8].enabled
         ? sampled_texture(st) : NULL;
     s_p.draws++;
+    s_p.draws_since_publish++;
     if (tex) s_p.textured_draws++;
     s_p.dirty = 1;
 
@@ -750,6 +796,28 @@ static void draw_stream(u32 prim, u32 base, u32 count, IndexFn resolve)
 #undef VERT
 }
 
+static void draw_stream(u32 prim, u32 base, u32 count, IndexFn resolve)
+{
+    /* If constant rows 0..3 are not an MVP for this title, every
+     * vertex fails the w/NDC gate and the frame stays clear-black.
+     * Detect a draw where no vertex survives and retry identity. */
+    const rsx_state *st = s_p.state;
+    if (st && count) {
+        Vertex probe;
+        int any = 0;
+        u32 n = count < 64u ? count : 64u;
+        for (u32 i = 0; i < n && !any; i++)
+            any = make_vertex(st, resolve(st, i, base), &probe);
+        if (!any) {
+            s_p.force_identity = 1;
+            draw_stream_inner(prim, base, count, resolve);
+            s_p.force_identity = 0;
+            return;
+        }
+    }
+    draw_stream_inner(prim, base, count, resolve);
+}
+
 /* ------------------------------------------------------------------ */
 /* rsx_backend vtable                                                  */
 
@@ -759,6 +827,8 @@ static void present_clear(void *ud, u32 flags, u32 color, float depth,
     (void)ud; (void)stencil;
     s_p.clear_argb = color;
     s_p.clears++;
+    s_p.clears_since_publish++;
+    atomic_fetch_add(&s_p.clears_a, 1);
     s_p.dirty = 1;
     u32 n = s_p.width * s_p.height;
     if (s_p.depth && (flags & 0x01u))
@@ -775,6 +845,30 @@ static void present_clear(void *ud, u32 flags, u32 color, float depth,
         for (u32 i = 0; i < n; i++) fb[i] = fill;
     } else {
         for (u32 i = 0; i < n; i++) fb[i] = (fb[i] & keep) | fill;
+    }
+    /* Mirror clear into guest surface (NV3089 source), sampled
+     * rows only for speed when surface == fb size it is exact. */
+    if (s_p.state && vm_base && s_p.state->surface_color_offset[0]) {
+        const rsx_state *st = s_p.state;
+        u32 pitch = st->surface_color_pitch[0];
+        u32 cw = st->surface_clip_w, ch = st->surface_clip_h;
+        if (cw && ch && cw <= 4096u && ch <= 4096u &&
+            pitch >= cw * 4u && pitch <= 32768u) {
+            u32 ea = cellGcmResolveLocated(1, st->surface_color_offset[0]);
+            if (ea < 0xE0000000u) {
+                u32 val = fill | (keep & 0xFF000000u ? 0xFF000000u : 0u);
+                for (u32 yy = 0; yy < ch; yy++) {
+                    u8 *row = vm_base + ea + (size_t)yy * pitch;
+                    for (u32 xx = 0; xx < cw; xx++) {
+                        u8 *d = row + (size_t)xx * 4u;
+                        if (flags & 0x80u) d[0] = (u8)(val >> 24);
+                        if (flags & 0x40u) d[1] = (u8)(val >> 16);
+                        if (flags & 0x20u) d[2] = (u8)(val >> 8);
+                        if (flags & 0x10u) d[3] = (u8)val;
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -846,6 +940,9 @@ int ps3native_present_init(uint32_t width, uint32_t height)
     atomic_store(&s_p.counter, 0);
     atomic_store(&s_p.frames, 0);
     atomic_store(&s_p.draws, 0);
+    atomic_store(&s_p.clears_a, 0);
+    atomic_store(&s_p.blits_a, 0);
+    atomic_store(&s_p.nonzero_a, 0);
     rsx_set_backend(&s_present_backend);
     fprintf(stderr, "[present] software RSX backend up %ux%u BGRA8 "
                     "(shell blits front buffer; DXT CPU-decoded)\n",
@@ -868,52 +965,120 @@ oom:
     return -1;
 }
 
+/* Nonzero-RGB pixel count, sampled every 4th pixel (diagnostic +
+ * scanout-vs-backend arbitration). */
+static u64 fb_nonzero(const u32 *fb)
+{
+    u64 nz = 0;
+    size_t n = (size_t)s_p.width * s_p.height;
+    for (size_t i = 0; i < n; i += 4)
+        if (fb[i] & 0x00FFFFFFu) nz++;
+    return nz;
+}
+
+/* Copy current guest display buffer (NV3089 blit destination /
+ * CPU-rendered scanout) into back fb, nearest-scaled.  Returns
+ * nonzero sampled pixels copied, 0 if no scanout / all black /
+ * unchanged checksum.  Guest bytes A,R,G,B -> fb ARGB u32. */
+static u64 scanout_copy(int force)
+{
+    if (!vm_base) return 0;
+    u32 off = 0, pitch = 0, gw = 0, gh = 0;
+    if (!cellGcm_current_scanout(&off, &pitch, &gw, &gh)) return 0;
+    if (!gw || !gh || gw > 4096u || gh > 4096u ||
+        pitch < gw * 4u || pitch > 32768u) return 0;
+    u32 ea = cellGcmResolveLocated(1, off);
+    if (ea >= 0xE0000000u) return 0;
+    const u8 *src = vm_base + ea;
+    u64 nz = 0, csum = 1469598103934665603ull;
+    for (u32 y = 0; y < gh; y += 2) {
+        const u8 *row = src + (size_t)y * pitch;
+        for (u32 x = 0; x < gw; x += 2) {
+            const u8 *px = row + (size_t)x * 4u;
+            if (px[1] | px[2] | px[3]) nz++;
+            csum ^= (u64)px[1] << 16 | (u64)px[2] << 8 | px[3];
+            csum *= 1099511628211ull;
+        }
+    }
+    if (!nz) return 0;
+    if (!force && csum == s_p.scanout_checksum) return 0;
+    u32 *fb = s_p.fb[s_p.back];
+    for (u32 y = 0; y < s_p.height; y++) {
+        const u8 *row = src + (size_t)(y * gh / s_p.height) * pitch;
+        u32 *dst = fb + (size_t)y * s_p.width;
+        for (u32 x = 0; x < s_p.width; x++) {
+            const u8 *px = row + (size_t)(x * gw / s_p.width) * 4u;
+            dst[x] = 0xFF000000u | ((u32)px[1] << 16) |
+                     ((u32)px[2] << 8) | px[3];
+        }
+    }
+    s_p.scanout_checksum = csum;
+    s_p.scanout_copies++;
+    atomic_fetch_add(&s_p.blits_a, 1);
+    return nz;
+}
+
 void ps3native_present_frame(void)
 {
     if (!s_p.fb[0]) return;
+    /* Arbitration: backend draws are authoritative when they
+     * produced visible pixels.  When this flip had no draws, or
+     * backend frame is (near-)black while guest scanout (NV3089
+     * blit / CPU render) has content, scanout wins -- that was
+     * the black-fullscreen gate: blitted frames never entered
+     * this framebuffer at all. */
+    {
+        u64 backend_nz = fb_nonzero(s_p.fb[s_p.back]);
+        size_t sampled = (size_t)s_p.width * s_p.height / 4u;
+        int backend_black = backend_nz * 1000u < sampled; /* <0.1% */
+        if (!s_p.draws_since_publish || backend_black) {
+            if (scanout_copy(backend_black && s_p.draws_since_publish))
+                s_p.dirty = 1;
+        }
+        atomic_store(&s_p.nonzero_a,
+                     fb_nonzero(s_p.fb[s_p.back]));
+    }
     if (!s_p.dirty) {
-        /* Flip with nothing cleared/drawn since the last publish:
-         * re-publish the front buffer unchanged.  Counter advances
-         * so the shell sees the guest flipping (alive, static
-         * frame) instead of a frozen counter; no rotation/memcpy
-         * needed because back already carries the front image. */
         atomic_fetch_add(&s_p.counter, 1);
         s_p.pixels_this_frame = 0;
+        s_p.draws_since_publish = 0;
+        s_p.clears_since_publish = 0;
         return;
     }
     s_p.dirty = 0;
     int old_front = atomic_load(&s_p.front);
     atomic_store(&s_p.front, s_p.back);
-    /* Next back buffer: neither the new front nor the one the shell
-     * was just reading. */
     s_p.back = (0 + 1 + 2) - old_front - atomic_load(&s_p.front);
     if (s_p.back < 0 || s_p.back >= PRESENT_BUFFERS ||
         s_p.back == atomic_load(&s_p.front))
         s_p.back = (atomic_load(&s_p.front) + 1) % PRESENT_BUFFERS;
-    /* Carry the published image forward: titles that clear every
-     * frame do not care, titles that draw incrementally do. */
     memcpy(s_p.fb[s_p.back], s_p.fb[atomic_load(&s_p.front)],
            (size_t)s_p.width * s_p.height * sizeof(u32));
     unsigned long long frames =
         atomic_fetch_add(&s_p.frames, 1) + 1;
     atomic_fetch_add(&s_p.counter, 1);
     s_p.pixels_this_frame = 0;
-    /* Frame 1 is the waiting frame from present_init; frame 2 is
-     * the guest's first real publish -- log both, then every 300. */
-    if (frames <= 2 || frames % 300 == 0) {
+    if (frames <= 3 || frames % 60 == 0) {
         u32 centre = s_p.fb[atomic_load(&s_p.front)]
             [(size_t)(s_p.height / 2) * s_p.width + s_p.width / 2];
-        fprintf(stderr, "[present] frame %llu draws %llu "
-                        "(textured %llu, dropped %llu) clears %llu "
-                        "centre BGRA %08X clear %08X\n",
+        fprintf(stderr, "[present] frame %llu draws %llu (+%llu) "
+                        "(textured %llu, dropped %llu) clears %llu (+%llu) "
+                        "scanout_copies %llu nonzero %llu centre BGRA %08X "
+                        "clear %08X\n",
                 frames,
                 (unsigned long long)atomic_load(&s_p.draws),
+                (unsigned long long)s_p.draws_since_publish,
                 (unsigned long long)s_p.textured_draws,
                 (unsigned long long)s_p.dropped_draws,
                 (unsigned long long)s_p.clears,
+                (unsigned long long)s_p.clears_since_publish,
+                (unsigned long long)s_p.scanout_copies,
+                (unsigned long long)atomic_load(&s_p.nonzero_a),
                 centre, s_p.clear_argb);
         fflush(stderr);
     }
+    s_p.draws_since_publish = 0;
+    s_p.clears_since_publish = 0;
 }
 
 const void *ps3native_guest_frame_pixels(void)
@@ -938,5 +1103,20 @@ uint64_t ps3native_guest_presented(void)
 uint64_t ps3native_guest_draws(void)
 {
     return (uint64_t)atomic_load(&s_p.draws);
+}
+
+uint64_t ps3native_guest_clears(void)
+{
+    return (uint64_t)atomic_load(&s_p.clears_a);
+}
+
+uint64_t ps3native_guest_blits(void)
+{
+    return (uint64_t)atomic_load(&s_p.blits_a);
+}
+
+uint64_t ps3native_guest_nonzero(void)
+{
+    return (uint64_t)atomic_load(&s_p.nonzero_a);
 }
 #endif /* rsx_commands.h present */

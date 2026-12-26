@@ -1,5 +1,7 @@
 import Combine
+import CoreImage
 import Foundation
+import SwiftUI
 import UIKit
 
 /// Per-game identity for the launcher, read from the user's own data
@@ -33,6 +35,31 @@ struct GameInfo: Equatable {
         version.map { "Version \($0)" } ?? "Version \u{2014}"
     }
     var hasGameData: Bool { title != nil || icon != nil }
+
+    /// Per-game theme accent: average colour of the game's own
+    /// ICON0 (universal HUD/launcher, only name/icon/accent vary
+    /// per title). Falls back to neutral white glass.
+    var accentColor: Color {
+        guard let icon, let ci = CIImage(image: icon) else {
+            return .white
+        }
+        let filter = CIFilter(name: "CIAreaAverage",
+                              parameters: [kCIInputImageKey: ci,
+                                           kCIInputExtentKey:
+                                            CIVector(cgRect: ci.extent)])
+        guard let out = filter?.outputImage else { return .white }
+        var pixel = [UInt8](repeating: 0, count: 4)
+        CIContext().render(out, toBitmap: &pixel, rowBytes: 4,
+                           bounds: CGRect(x: 0, y: 0, width: 1, height: 1),
+                           format: .RGBA8,
+                           colorSpace: CGColorSpaceCreateDeviceRGB())
+        // Brighten dark averages so the accent reads on black.
+        func lift(_ v: UInt8) -> Double {
+            min(1.0, Double(v) / 255.0 * 1.6 + 0.25)
+        }
+        return Color(red: lift(pixel[0]), green: lift(pixel[1]),
+                     blue: lift(pixel[2]))
+    }
 
     static func == (lhs: GameInfo, rhs: GameInfo) -> Bool {
         lhs.title == rhs.title && lhs.titleID == rhs.titleID

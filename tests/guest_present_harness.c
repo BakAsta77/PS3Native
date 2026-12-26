@@ -26,6 +26,15 @@ u32 cellGcmResolveLocated(int location, u32 offset)
     (void)location;
     return offset;
 }
+/* Fake scanout registry: test sets these to simulate NV3089 blit
+ * landing in guest display buffer. */
+static u32 s_scan_off, s_scan_pitch, s_scan_w, s_scan_h;
+int cellGcm_current_scanout(u32 *off, u32 *pitch, u32 *w, u32 *h)
+{
+    if (!s_scan_w) return 0;
+    *off = s_scan_off; *pitch = s_scan_pitch; *w = s_scan_w; *h = s_scan_h;
+    return 1;
+}
 
 static int failures;
 #define CHECK(cond, ...) do {                                   \
@@ -195,6 +204,58 @@ int main(void)
     CHECK(ps3native_guest_presented() == 5,
           "total presented = %llu, want 5 (waiting+clear+3 draws)",
           (unsigned long long)ps3native_guest_presented());
+
+    /* Scanout/blit gate: clear black, no draws, guest display
+     * buffer holds magenta (A,R,G,B bytes) -> present must copy
+     * scanout, not publish black. */
+    s_backend->clear(s_backend->userdata, 0xF1, 0xFF000000u, 1.0f, 0);
+    ps3native_present_frame();
+    CHECK(pixel_at(32, 32) == 0xFF000000u, "pre-scanout black");
+    s_scan_off = 0x40000; s_scan_pitch = 64 * 4; s_scan_w = 64; s_scan_h = 64;
+    for (int i = 0; i < 64 * 64; i++) {
+        vm_base[0x40000 + i * 4 + 0] = 0xFF;
+        vm_base[0x40000 + i * 4 + 1] = 0xFF;
+        vm_base[0x40000 + i * 4 + 2] = 0x00;
+        vm_base[0x40000 + i * 4 + 3] = 0xFF;
+    }
+    ps3native_present_frame();
+    CHECK(pixel_at(32, 32) == 0xFFFF00FFu,
+          "scanout magenta not presented: %08X", pixel_at(32, 32));
+    CHECK(ps3native_guest_blits() >= 1, "blits counter");
+    CHECK(ps3native_guest_nonzero() > 0, "nonzero counter");
+    CHECK(ps3native_guest_clears() >= 1, "clears counter");
+
+    /* Textured draw with default black vertex colour (attr3
+     * disabled, reset 0,0,0,1) must not multiply texture black. */
+    s_scan_w = 0;
+    memset(&st.vertex_constants, 0, sizeof st.vertex_constants);
+    st.vertex_attribs[3].enabled = 0;
+    st.vertex_data4f[3][0] = st.vertex_data4f[3][1] =
+        st.vertex_data4f[3][2] = 0; st.vertex_data4f[3][3] = 1;
+    st.vertex_attribs[8].enabled = 1;
+    st.textures[0].control0 = 0x80000000u;
+    s_backend->clear(s_backend->userdata, 0xF1, 0xFF000000u, 1.0f, 0);
+    s_backend->draw_arrays(s_backend->userdata,
+                           RSX_PRIMITIVE_TRIANGLE_STRIP, 0, 4);
+    ps3native_present_frame();
+    CHECK(((pixel_at(16, 32) >> 16) & 0xFFu) > 200,
+          "black-attr textured quad should be red: %08X", pixel_at(16, 32));
+
+    /* Mirror: draw into named guest surface, guest bytes get
+     * A,R,G,B pixel (NV3089 source). */
+    st.surface_color_offset[0] = 0x50000;
+    st.surface_color_pitch[0] = 64 * 4;
+    st.surface_clip_w = 64; st.surface_clip_h = 64;
+    s_backend->draw_arrays(s_backend->userdata,
+                           RSX_PRIMITIVE_TRIANGLE_STRIP, 0, 4);
+    ps3native_present_frame();
+    {
+        const u8 *px = vm_base + 0x50000 + (32 * 64 + 16) * 4;
+        CHECK(px[1] > 200 && px[3] < 60,
+              "mirrored guest surface pixel A=%u R=%u G=%u B=%u",
+              px[0], px[1], px[2], px[3]);
+    }
+    st.surface_color_offset[0] = 0;
 
     if (failures) {
         printf("guest_present harness: %d failure(s)\n", failures);

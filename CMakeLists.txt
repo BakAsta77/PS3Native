@@ -24,6 +24,7 @@ if(CMAKE_SYSTEM_NAME STREQUAL "iOS")
         templates/ios-app/SettingsStore.swift
         templates/ios-app/GameInfo.swift
         templates/ios-app/SettingsView.swift
+        templates/ios-app/PerfStats.swift
         templates/ios-app/icons/AppIcon120.png
         templates/ios-app/icons/AppIcon180.png
         templates/ios-app/icons/AppIcon152.png

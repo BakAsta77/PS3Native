@@ -97,6 +97,10 @@ final class GuestLoader: ObservableObject {
         return (pixels, width, height, counter)
     }
 
+    /// Published present-frame counter (0 without frame ABI);
+    /// PerfStats derives FPS from its delta.
+    func frameCounterValue() -> UInt64 { frameCounterFn?() ?? 0 }
+
     var statusText: String {
         switch status {
         case .notLoaded: return "Guest not loaded yet"

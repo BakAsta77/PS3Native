@@ -188,6 +188,12 @@ private struct GameMetalView: UIViewRepresentable {
         }
 
         func draw(in view: MTKView) {
+            let presentStart = ProcessInfo.processInfo.systemUptime
+            defer {
+                PerfStats.shared.recordPresent(
+                    milliseconds: (ProcessInfo.processInfo.systemUptime
+                                   - presentStart) * 1000)
+            }
             guard let commandQueue, let pipeline, let sampler,
                   let descriptor = view.currentRenderPassDescriptor,
                   let drawable = view.currentDrawable,
@@ -230,6 +236,14 @@ private struct GameMetalView: UIViewRepresentable {
             }
             encoder.endEncoding()
             commandBuffer.present(drawable)
+            // Real GPU time of this present/blit pass for the
+            // overlay's GPU ms (not silicon utilization).
+            commandBuffer.addCompletedHandler { buffer in
+                let ms = (buffer.gpuEndTime - buffer.gpuStartTime) * 1000
+                if ms > 0 {
+                    PerfStats.shared.recordGPU(milliseconds: ms)
+                }
+            }
             commandBuffer.commit()
         }
     }

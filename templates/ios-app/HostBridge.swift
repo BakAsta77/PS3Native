@@ -452,84 +452,137 @@ final class HostBridge: ObservableObject {
 // MARK: - Touch HUD overlay
 //
 // Always-present virtual pad (slot 0 merges with any physical
-// controller): left/right joysticks, face diamond, L1/L2/R1/R2,
-// d-pad, Start/Select. L3/R3 are physical-controller only for now.
-// Buttons use minimumDistance-0 drag gestures so multi-touch
-// (stick + button) works; state lands in HostBridge.touch*.
+// controller). Spread landscape layout, no overlaps (2026-12-26
+// redesign): L2/L1 + R2/R1 pills stacked in top corners,
+// SELECT/START small side-by-side top centre, d-pad cross
+// mid-left, face diamond mid-right (glassy circles, coloured PS
+// symbols), sticks bottom. Gear lives top-centre in ContentView,
+// clear of R2. Buttons use minimumDistance-0 drag gestures so
+// multi-touch (stick + button) works; state in HostBridge.touch*.
 
 struct TouchHUDView: View {
     enum TriggerSide { case left, right }
     @ObservedObject var bridge: HostBridge
+    /// Universal HUD for every ported game; only this accent
+    /// (from the game's ICON0) varies per title.
+    var accent: Color = .white
 
+    /// HUD A (approved mockup 2026-12-26): L1/L2 + R1/R2 glass
+    /// pills side-by-side in the top corners, SELECT/START small
+    /// left of centre (stats pill owns top centre, gear right of
+    /// it — both in ContentView), big glass d-pad disc bottom-left
+    /// with the left stick beside it, face diamond right with the
+    /// right stick below-left of it. Sizes scale down on short
+    /// landscape heights so nothing overlaps.
     var body: some View {
         GeometryReader { geo in
+            let w = geo.size.width
+            let h = geo.size.height
+            let li = max(geo.safeAreaInsets.leading, 14)
+            let ri = max(geo.safeAreaInsets.trailing, 14)
+            let ti = max(geo.safeAreaInsets.top, 10)
+            let scale = min(1.0, max(0.78, h / 430))
             ZStack {
-                // Shoulders + start/select along the top.
-                HStack(alignment: .top) {
-                    VStack(spacing: 8) {
-                        hudButton("L2", .a, trigger: .left)
-                        hudButton("L1", .leftShoulder)
-                    }
-                    Spacer()
-                    VStack(spacing: 8) {
-                        hudButton("SELECT", .back, small: true)
-                        hudButton("START", .start, small: true)
-                    }
-                    Spacer()
-                    VStack(spacing: 8) {
-                        hudButton("R2", .a, trigger: .right)
-                        hudButton("R1", .rightShoulder)
-                    }
+                // Shoulder pills side-by-side, top corners (mockup).
+                HStack(spacing: 10) {
+                    hudButton("L1", .leftShoulder, kind: .pill, tint: accent)
+                    hudButton("L2", .a, kind: .pill, tint: accent, trigger: .left)
                 }
-                .padding(.horizontal, 16)
-                .frame(maxHeight: .infinity, alignment: .top)
+                .scaleEffect(scale)
+                .position(x: li + 86 * scale, y: ti + 34 * scale)
 
-                // D-pad above the left stick.
-                VStack(spacing: 4) {
-                    hudButton("▲", .dpadUp, small: true)
-                    HStack(spacing: 4) {
-                        hudButton("◀", .dpadLeft, small: true)
-                        hudButton("▶", .dpadRight, small: true)
-                    }
-                    hudButton("▼", .dpadDown, small: true)
+                HStack(spacing: 10) {
+                    hudButton("R1", .rightShoulder, kind: .pill, tint: accent)
+                    hudButton("R2", .a, kind: .pill, tint: accent, trigger: .right)
                 }
-                .position(x: 84, y: geo.size.height - 300)
+                .scaleEffect(scale)
+                .position(x: w - ri - 86 * scale, y: ti + 34 * scale)
 
-                JoystickView(label: "L") { x, y in
+                // SELECT / START small, left of the stats pill.
+                HStack(spacing: 10) {
+                    hudButton("SELECT", .back, kind: .small, tint: accent)
+                    hudButton("START", .start, kind: .small, tint: accent)
+                }
+                .scaleEffect(scale)
+                .position(x: w / 2 - 205 * scale, y: ti + 24 * scale)
+
+                // D-pad: big glass disc + cross, bottom-left.
+                ZStack {
+                    glassDisc(diameter: 150)
+                    hudButton("\u{25B2}", .dpadUp, kind: .dpad).offset(y: -46)
+                    hudButton("\u{25BC}", .dpadDown, kind: .dpad).offset(y: 46)
+                    hudButton("\u{25C0}", .dpadLeft, kind: .dpad).offset(x: -46)
+                    hudButton("\u{25B6}", .dpadRight, kind: .dpad).offset(x: 46)
+                    RoundedRectangle(cornerRadius: 6)
+                        .fill(Color.white.opacity(0.14))
+                        .frame(width: 30, height: 30)
+                        .allowsHitTesting(false)
+                }
+                .scaleEffect(scale)
+                .position(x: li + 88 * scale, y: h - 104 * scale)
+
+                JoystickView(label: "L", diameter: 132 * scale) { x, y in
                     bridge.touchLeftStick = (x, y)
                 }
-                .position(x: 96, y: geo.size.height - 120)
+                .position(x: li + 242 * scale, y: h - 92 * scale)
 
-                JoystickView(label: "R", diameter: 96) { x, y in
+                JoystickView(label: "R", diameter: 124 * scale) { x, y in
                     bridge.touchRightStick = (x, y)
                 }
-                .position(x: geo.size.width - 216,
-                          y: geo.size.height - 104)
+                .position(x: w - ri - 238 * scale, y: h - 88 * scale)
 
-                // Face diamond, positional: △ top, ○ right,
-                // × bottom, □ left.
+                // Face diamond: glassy circles, coloured symbols.
                 ZStack {
-                    hudButton("△", .y).offset(y: -56)
-                    hudButton("○", .b).offset(x: 56)
-                    hudButton("×", .a).offset(y: 56)
-                    hudButton("□", .x).offset(x: -56)
+                    hudButton("\u{25B3}", .y, kind: .face,
+                              tint: Color(red: 0.35, green: 0.95, blue: 0.55))
+                        .offset(y: -56)
+                    hudButton("\u{25CB}", .b, kind: .face,
+                              tint: Color(red: 1.0, green: 0.42, blue: 0.42))
+                        .offset(x: 56)
+                    hudButton("\u{00D7}", .a, kind: .face,
+                              tint: Color(red: 0.45, green: 0.65, blue: 1.0))
+                        .offset(y: 56)
+                    hudButton("\u{25A1}", .x, kind: .face,
+                              tint: Color(red: 1.0, green: 0.55, blue: 0.85))
+                        .offset(x: -56)
                 }
-                .position(x: geo.size.width - 96,
-                          y: geo.size.height - 150)
+                .scaleEffect(scale)
+                .position(x: w - ri - 92 * scale, y: h - 148 * scale)
             }
         }
-        .allowsHitTesting(true)
     }
 
-    /// `trigger` buttons (L2/R2) drive the analog trigger instead
-    /// of a button bit; cellPad derives L2/R2 buttons from the
-    /// trigger axis threshold, exactly like a physical pad.
+    /// Liquid-glass disc behind the d-pad cross (mockup A):
+    /// translucent fill, specular top rim, soft shadow.
+    private func glassDisc(diameter: CGFloat) -> some View {
+        Circle()
+            .fill(Color.white.opacity(0.07))
+            .overlay {
+                Circle().stroke(
+                    LinearGradient(colors: [.white.opacity(0.6),
+                                            .white.opacity(0.10)],
+                                   startPoint: .top, endPoint: .bottom),
+                    lineWidth: 1.2)
+            }
+            .overlay(alignment: .top) {
+                Ellipse()
+                    .fill(Color.white.opacity(0.16))
+                    .frame(width: diameter * 0.62, height: diameter * 0.24)
+                    .blur(radius: 6)
+                    .padding(.top, diameter * 0.07)
+            }
+            .frame(width: diameter, height: diameter)
+            .shadow(color: .black.opacity(0.35), radius: 8, y: 3)
+            .allowsHitTesting(false)
+    }
+
     private func hudButton(
         _ label: String, _ button: HostBridge.Btn,
-        small: Bool = false,
+        kind: HUDButton.Kind = .face,
+        tint: Color = .white,
         trigger: TriggerSide? = nil
     ) -> some View {
-        HUDButton(label: label, small: small) { pressed in
+        HUDButton(label: label, kind: kind, tint: tint) { pressed in
             if let trigger {
                 if trigger == .left {
                     bridge.touchTriggers.l = pressed ? 1 : 0
@@ -546,25 +599,56 @@ struct TouchHUDView: View {
 }
 
 private struct HUDButton: View {
+    enum Kind { case pill, small, dpad, face }
     let label: String
-    var small = false
+    var kind: Kind = .face
+    var tint: Color = .white
     let onPress: (Bool) -> Void
     @State private var pressed = false
 
+    private var size: CGSize {
+        switch kind {
+        case .pill: return CGSize(width: 82, height: 48)
+        case .small: return CGSize(width: 80, height: 36)
+        case .dpad: return CGSize(width: 48, height: 48)
+        case .face: return CGSize(width: 62, height: 62)
+        }
+    }
+    private var isCircle: Bool { kind == .face || kind == .dpad }
+
     var body: some View {
         Text(label)
-            .font(.system(size: small ? 13 : 17, weight: .bold,
-                          design: .rounded))
-            .foregroundStyle(pressed ? .black : .white)
-            .frame(width: small ? 52 : 60, height: small ? 40 : 60)
-            .background(pressed ? Color.white.opacity(0.85)
-                                : Color.white.opacity(0.14),
-                        in: RoundedRectangle(cornerRadius: 14,
-                                             style: .continuous))
-            .overlay {
-                RoundedRectangle(cornerRadius: 14, style: .continuous)
-                    .stroke(.white.opacity(0.25), lineWidth: 1)
+            .font(.system(size: kind == .face ? 24
+                          : kind == .small ? 11 : 15,
+                          weight: .bold, design: .rounded))
+            .foregroundStyle(pressed ? Color.black
+                             : (kind == .face ? tint : .white))
+            .frame(width: size.width, height: size.height)
+            .background {
+                let shape = isCircle
+                    ? AnyShape(Circle())
+                    : AnyShape(Capsule())
+                shape.fill(pressed
+                    ? tint.opacity(0.85)
+                    : Color.white.opacity(0.10))
+                shape.stroke(
+                    LinearGradient(
+                        colors: [.white.opacity(0.65),
+                                 .white.opacity(0.12)],
+                        startPoint: .top, endPoint: .bottom),
+                    lineWidth: 1.2)
+                // Specular glass highlight (mockup A sheen).
+                Ellipse()
+                    .fill(Color.white.opacity(pressed ? 0.10 : 0.20))
+                    .frame(width: size.width * 0.62,
+                           height: size.height * 0.30)
+                    .blur(radius: 5)
+                    .offset(y: -size.height * 0.26)
+                    .allowsHitTesting(false)
             }
+            .shadow(color: .black.opacity(0.35), radius: 6, y: 2)
+            .scaleEffect(pressed ? 0.93 : 1)
+            .animation(.easeOut(duration: 0.08), value: pressed)
             .contentShape(Rectangle())
             .gesture(
                 DragGesture(minimumDistance: 0)
@@ -587,21 +671,36 @@ private struct HUDButton: View {
 
 private struct JoystickView: View {
     let label: String
-    var diameter: CGFloat = 128
+    var diameter: CGFloat = 124
     let onChange: (Float, Float) -> Void // x right+, y up+, -1...1
     @State private var knob: CGSize = .zero
+    @State private var active = false
 
     var body: some View {
         ZStack {
             Circle()
-                .fill(Color.white.opacity(0.08))
-                .overlay { Circle().stroke(.white.opacity(0.25)) }
+                .fill(Color.white.opacity(active ? 0.13 : 0.07))
+                .overlay {
+                    Circle().stroke(
+                        LinearGradient(
+                            colors: [.white.opacity(0.5),
+                                     .white.opacity(0.12)],
+                            startPoint: .top, endPoint: .bottom),
+                        lineWidth: 1)
+                }
+            Circle()
+                .stroke(Color.white.opacity(0.10), lineWidth: 1)
+                .frame(width: diameter * 0.68, height: diameter * 0.68)
             Text(label)
                 .font(.caption.weight(.bold))
-                .foregroundStyle(.white.opacity(0.5))
+                .foregroundStyle(.white.opacity(0.45))
             Circle()
-                .fill(Color.white.opacity(0.28))
+                .fill(LinearGradient(
+                    colors: [.white.opacity(0.45), .white.opacity(0.20)],
+                    startPoint: .top, endPoint: .bottom))
+                .overlay { Circle().stroke(.white.opacity(0.35)) }
                 .frame(width: diameter * 0.44, height: diameter * 0.44)
+                .shadow(color: .black.opacity(0.4), radius: 6, y: 2)
                 .offset(knob)
         }
         .frame(width: diameter, height: diameter)
@@ -609,6 +708,7 @@ private struct JoystickView: View {
         .gesture(
             DragGesture(minimumDistance: 0)
                 .onChanged { value in
+                    active = true
                     let radius = diameter / 2
                     var dx = value.translation.width
                     var dy = value.translation.height
@@ -621,6 +721,7 @@ private struct JoystickView: View {
                     onChange(Float(dx / radius), Float(-dy / radius))
                 }
                 .onEnded { _ in
+                    active = false
                     knob = .zero
                     onChange(0, 0)
                 }

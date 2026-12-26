@@ -84,6 +84,11 @@ uint64_t ps3native_guest_frame_counter(void);
  * init; safe to call from any thread. */
 uint64_t ps3native_guest_presented(void);
 uint64_t ps3native_guest_draws(void);
+uint64_t ps3native_guest_clears(void);
+/* Scanout (NV3089 blit / CPU display-buffer) copies published. */
+uint64_t ps3native_guest_blits(void);
+/* Sampled nonzero-RGB pixels in last published back buffer. */
+uint64_t ps3native_guest_nonzero(void);
 
 #ifdef __cplusplus
 }

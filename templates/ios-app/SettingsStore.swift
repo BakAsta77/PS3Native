@@ -21,7 +21,8 @@ import Foundation
 ///   "sharpnessCAS": Int 0...100,
 ///   "anisotropicFiltering": 0 | 2 | 4 | 8 | 16   (0 = 1x, no AF),
 ///   "colorProfile": "standard" | "vivid" | "warm" | "cool",
-///   "hdTextures": Bool
+///   "hdTextures": Bool,
+///   "showPerfOverlay": Bool   (shell FPS/CPU/GPU pill, default on)
 /// }
 /// `internalResolutionScale/Width/Height` are derived from
 /// `internalResolution` on encode and ignored on decode, so a guest
@@ -129,6 +130,8 @@ struct LauncherSettings: Codable, Equatable {
     var anisotropicFiltering: Int = 0
     var colorProfile: ColorProfile = .standard
     var hdTextures: Bool = false
+    /// FPS/CPU/GPU stats pill over the game (shell-only).
+    var showPerfOverlay: Bool = true
 
     static let defaults = LauncherSettings()
     static let anisotropicOptions = [0, 2, 4, 8, 16]
@@ -151,6 +154,7 @@ struct LauncherSettings: Codable, Equatable {
             "af=\(Self.anisotropicLabel(anisotropicFiltering))",
             "color=\(colorProfile.rawValue)",
             "hdTextures=\(hdTextures ? "on" : "off")",
+            "perfOverlay=\(showPerfOverlay ? "on" : "off")",
         ].joined(separator: " ")
     }
 
@@ -169,6 +173,7 @@ struct LauncherSettings: Codable, Equatable {
         case anisotropicFiltering
         case colorProfile
         case hdTextures
+        case showPerfOverlay
     }
 
     init() {}
@@ -188,6 +193,7 @@ struct LauncherSettings: Codable, Equatable {
         anisotropicFiltering = Self.anisotropicOptions.contains(af) ? af : 0
         colorProfile = try c.decodeIfPresent(ColorProfile.self, forKey: .colorProfile) ?? .standard
         hdTextures = try c.decodeIfPresent(Bool.self, forKey: .hdTextures) ?? false
+        showPerfOverlay = try c.decodeIfPresent(Bool.self, forKey: .showPerfOverlay) ?? true
     }
 
     func encode(to encoder: Encoder) throws {
@@ -204,6 +210,7 @@ struct LauncherSettings: Codable, Equatable {
         try c.encode(anisotropicFiltering, forKey: .anisotropicFiltering)
         try c.encode(colorProfile, forKey: .colorProfile)
         try c.encode(hdTextures, forKey: .hdTextures)
+        try c.encode(showPerfOverlay, forKey: .showPerfOverlay)
     }
 }
 
