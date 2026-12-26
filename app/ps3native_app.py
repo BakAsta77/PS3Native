@@ -395,24 +395,34 @@ _NOISE_TILE = [[_rng.randint(-2, 2) for _ in range(256)]
                for _ in range(256)]
 
 
-def scene_rows(w=1280, h=800):
-    """Scene bitmap rows at w x h, full resolution (crisp borders).
+SCENE_VERSION = 2
 
-    Inlined scene_colour with glow LUT; panel SDF only near corners."""
+
+def _scene_bytes(w, h):
+    """Scene RGB bytes at w x h. Inlined scene_colour, glow LUT,
+    panel SDF only near corners; no hex-string round-trip."""
     sx, sy = DESIGN_W / w, DESIGN_H / h
     panels = list(PANELS.values())
     lut = _GLOW_LUT
-    rows = []
+    noise = _NOISE_TILE
+    # per-column precompute: base-gradient t part + glow dx^2
+    col_t = [((px + 0.5) * sx) / DESIGN_W * 0.5 for px in range(w)]
+    col_g1 = [(((px + 0.5) * sx - 1160) / 780.0) ** 2 for px in range(w)]
+    col_g2 = [(((px + 0.5) * sx + 70) / 680.0) ** 2 for px in range(w)]
+    col_x = [(px + 0.5) * sx for px in range(w)]
+    body = bytearray(w * h * 3)
+    i = 0
     for py in range(h):
         y = (py + 0.5) * sy
         v = y / DESIGN_H
         gy1 = ((y + 90) / 780.0) ** 2
         gy2 = ((y - 870) / 680.0) ** 2
         active = [r for r in panels if r[1] - 2 <= y <= r[3] + 2]
-        row = []
+        nrow = noise[py & 255]
+        vt = v * 0.8
         for px in range(w):
-            x = (px + 0.5) * sx
-            t = x / DESIGN_W * 0.5 + v * 0.8
+            x = col_x[px]
+            t = col_t[px] + vt
             if t > 1.0:
                 t = 1.0
             if t < 0.55:
@@ -421,19 +431,18 @@ def scene_rows(w=1280, h=800):
             else:
                 k = (t - 0.55) / 0.45
                 r_ = 23 + 5 * k; g_ = 16 + 2 * k; b_ = 28 - 22 * k
-            d2 = ((x - 1160) / 780.0) ** 2 + gy1
+            d2 = col_g1[px] + gy1
             if d2 < 1.0:
                 k = lut[int(d2 * 1024)] * 0.66
                 r_ += (168 - r_) * k; g_ += (124 - g_) * k
                 b_ += (46 - b_) * k
-            d2 = ((x + 70) / 680.0) ** 2 + gy2
+            d2 = col_g2[px] + gy2
             if d2 < 1.0:
                 k = lut[int(d2 * 1024)] * 0.55
                 r_ += (122 - r_) * k; g_ += (77 - g_) * k
                 b_ += (20 - b_) * k
             for rect in active:
                 if rect[0] - 2 <= x <= rect[2] + 2:
-                    # interior fast path, SDF only near border/corners
                     if rect[0] + 2 < x < rect[2] - 2 and \
                             rect[1] + 18 < y < rect[3] - 22 and \
                             (rect[0] + PANEL_R < x < rect[2] - PANEL_R
@@ -454,15 +463,15 @@ def scene_rows(w=1280, h=800):
                             g_ += (41 - g_) * 0.62
                             b_ += (29 - b_) * 0.62
                         top = y - rect[1]
-                        if top < 16:  # specular band, top inside
+                        if top < 16:
                             k = (1.0 - top / 16.0) ** 2 * 0.12
                             r_ += (255 - r_) * k; g_ += (248 - g_) * k
                             b_ += (230 - b_) * k
                         bot = rect[3] - y
-                        if bot < 20:  # inner shadow, bottom inside
+                        if bot < 20:
                             k = (1.0 - bot / 20.0) ** 2 * 0.18
                             r_ -= r_ * k; g_ -= g_ * k; b_ -= b_ * k
-                        if d > -1.2:  # bezel rim light
+                        if d > -1.2:
                             a = (d + 1.2) / 2.2
                             if a > 1.0:
                                 a = 1.0
@@ -479,70 +488,150 @@ def scene_rows(w=1280, h=800):
                             r_ += (er - r_) * a; g_ += (eg - g_) * a
                             b_ += (eb - b_) * a
                     break
-            n = _NOISE_TILE[py & 255][px & 255]
-            row.append("#%02x%02x%02x" % (int(r_) + n, int(g_) + n,
-                                          int(b_) + n))
+            n = nrow[px & 255]
+            body[i] = max(0, min(255, int(r_) + n))
+            body[i + 1] = max(0, min(255, int(g_) + n))
+            body[i + 2] = max(0, min(255, int(b_) + n))
+            i += 3
+    return bytes(body)
+
+
+def scene_rows(w=1280, h=800):
+    """Scene bitmap rows of #rrggbb at w x h."""
+    body = _scene_bytes(w, h)
+    rows = []
+    i = 0
+    for _y in range(h):
+        row = []
+        for _x in range(w):
+            row.append("#%02x%02x%02x" % (body[i], body[i + 1],
+                                          body[i + 2]))
+            i += 3
         rows.append(row)
     return rows
 
 
 def scene_ppm(w=1280, h=800):
-    """Scene as PPM bytes -- PhotoImage(data=) loads far faster
-    than put() of a million hex strings."""
-    rows = scene_rows(w, h)
-    body = bytearray()
-    for row in rows:
-        for px in row:
-            body += bytes.fromhex(px[1:])
-    return b"P6\n%d %d\n255\n" % (w, h) + bytes(body)
+    """Scene as PPM bytes for PhotoImage(data=)."""
+    return b"P6\n%d %d\n255\n" % (w, h) + _scene_bytes(w, h)
+
+
+def scene_ppm_cached(w, h, cache_dir=None):
+    """Scene PPM, disk-cached in app/.cache keyed by size+version.
+
+    First launch renders (half-res in layout, <1s); later launches
+    load the PPM from disk in milliseconds. Cache failures are
+    non-fatal -- fall back to rendering."""
+    cache_dir = Path(cache_dir) if cache_dir else APP_DIR / ".cache"
+    path = cache_dir / f"scene-v{SCENE_VERSION}-{w}x{h}.ppm"
+    header = b"P6\n%d %d\n255\n" % (w, h)
+    try:
+        data = path.read_bytes()
+        if data.startswith(header) and \
+                len(data) == len(header) + w * h * 3:
+            return data
+    except OSError:
+        pass
+    data = scene_ppm(w, h)
+    try:
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_suffix(".tmp")
+        tmp.write_bytes(data)
+        tmp.replace(path)
+    except OSError:
+        pass
+    return data
+
+
+def _pill_pixels(w, h, fill, edge, bg_fn, sheen=None):
+    """Yield (r,g,b) per pixel, row-major. Smooth specular (per-row)
+    + smooth diagonal sheen (per-column factor, cosine falloff --
+    no quantization bands/stripes). Analytic capsule AA coverage;
+    bg_fn only sampled near/outside the edge (fast interior)."""
+    fill_c = _rgb(fill) if fill else None
+    edge_c = _rgb(edge)
+    r = h / 2.0
+    # sheen factor per column: smooth raised-cosine, width 0.44
+    sheen_col = None
+    if sheen is not None:
+        import math
+        sheen_col = []
+        for px in range(w):
+            sd = (px + 0.5) / w - sheen
+            sheen_col.append(
+                0.5 * (1.0 + math.cos(math.pi * sd / 0.22))
+                if abs(sd) < 0.22 else 0.0)
+    for py in range(h):
+        y = py + 0.5
+        spec = max(0.0, 1.0 - y / (h * 0.55)) ** 2
+        spec_k = spec * (0.20 if fill_c else 0.12)
+        # row base colour (fill + specular); ghost handled per-pixel
+        if fill_c:
+            base = _blend(fill_c, (255, 250, 235), spec_k)
+        dy = y - r
+        for px in range(w):
+            x = px + 0.5
+            cx = r if x < r else (w - r if x > w - r else x)
+            dx = x - cx
+            d = (dx * dx + dy * dy) ** 0.5 - r
+            if d < -1.5:
+                c = base if fill_c else None
+                if c is None:
+                    bg = bg_fn(px, py)
+                    c = _blend(_blend(bg, (255, 242, 216), 0.06),
+                               (255, 250, 235), spec_k)
+                if sheen_col is not None and sheen_col[px] > 0:
+                    # diagonal tilt: shift sheen centre by row
+                    k = sheen_col[px] * 0.20
+                    c = _blend(c, (255, 252, 240), k)
+                yield c
+                continue
+            bg = bg_fn(px, py)
+            inside = base if fill_c else _blend(
+                _blend(bg, (255, 242, 216), 0.06),
+                (255, 250, 235), spec_k)
+            if sheen_col is not None and sheen_col[px] > 0:
+                inside = _blend(inside, (255, 252, 240),
+                                sheen_col[px] * 0.20)
+            if d < -0.6:
+                c = _blend(inside, edge_c,
+                           max(0.0, (d + 1.5) / 0.9) * 0.55)
+            elif d < 0.6:
+                c = _blend(inside, edge_c,
+                           0.55 + 0.45 * (d + 0.6) / 1.2)
+            elif d < 1.6:
+                c = _blend(edge_c, bg, (d - 0.6) / 1.0)
+            else:
+                c = bg
+            yield c
 
 
 def pill_rows(w, h, fill, edge, bg_fn, sheen=None):
     """AA capsule bitmap rows; bg_fn(px, py) -> (r,g,b) behind it.
+    fill may be None for ghost pills (scene shows through)."""
+    pxs = _pill_pixels(w, h, fill, edge, bg_fn, sheen)
+    return [["#%02x%02x%02x" % next(pxs) for _ in range(w)]
+            for _ in range(h)]
 
-    fill may be None for ghost pills (scene shows through, light edge).
-    """
-    fill_c = _rgb(fill) if fill else None
-    edge_c = _rgb(edge)
-    r = h / 2.0
-    rows = []
-    for py in range(h):
-        row = []
-        for px in range(w):
-            # capsule SDF, 2x2 supersample
-            acc = [0.0, 0.0, 0.0]
-            for oy in (0.25, 0.75):
-                for ox in (0.25, 0.75):
-                    x, y = px + ox, py + oy
-                    cx = min(max(x, r), w - r)
-                    d = ((x - cx) ** 2 + (y - r) ** 2) ** 0.5 - r
-                    bg = bg_fn(px, py)
-                    inside = fill_c if fill_c else \
-                        _blend(bg, (255, 242, 216), 0.06)
-                    # glass finish: top specular falloff + pointer
-                    # sheen diagonal (liquid_glass_design skill)
-                    spec = max(0.0, 1.0 - y / (h * 0.55)) ** 2
-                    inside = _blend(inside, (255, 250, 235),
-                                    spec * (0.20 if fill_c else 0.12))
-                    if sheen is not None:
-                        sd = abs(x / w - sheen - (y / h - 0.5) * 0.35)
-                        if sd < 0.20:
-                            inside = _blend(inside, (255, 252, 240),
-                                            (1.0 - sd / 0.20) * 0.22)
-                    if d < -1.0:
-                        c = inside
-                    elif d < 0.6:
-                        c = _blend(inside, edge_c,
-                                   max(0.0, min(1.0, (d + 1.0) / 1.6)))
-                    elif d < 1.4:
-                        c = _blend(edge_c, bg, (d - 0.6) / 0.8)
-                    else:
-                        c = bg
-                    acc[0] += c[0]; acc[1] += c[1]; acc[2] += c[2]
-            row.append("#%02x%02x%02x" %
-                       tuple(round(a / 4) for a in acc))
-        rows.append(row)
-    return rows
+
+def pill_ppm(w, h, fill, edge, bg_fn, sheen=None):
+    """Pill as PPM bytes -- PhotoImage(data=) avoids put() banding
+    seen on Windows and loads faster."""
+    body = bytearray(w * h * 3)
+    i = 0
+    for c in _pill_pixels(w, h, fill, edge, bg_fn, sheen):
+        body[i] = c[0]; body[i + 1] = c[1]; body[i + 2] = c[2]
+        i += 3
+    return b"P6\n%d %d\n255\n" % (w, h) + bytes(body)
+
+
+def node_ppm(state, index, pulse_on=True, size=_NODE_SIZE, bg=CARD):
+    rows = render_node_rows(state, index, pulse_on, size=size, bg=bg)
+    body = bytearray()
+    for row in rows:
+        for px in row:
+            body += bytes.fromhex(px[1:])
+    return b"P6\n%d %d\n255\n" % (size, size) + bytes(body)
 
 
 def gui() -> int:
@@ -644,8 +733,8 @@ def gui() -> int:
         if img is None:
             def bg_fn(px, py):
                 return scene_colour(dx + px / s, dy + py / s)
-            img = tk.PhotoImage(width=pw, height=ph)
-            img.put(pill_rows(pw, ph, fill, edge, bg_fn, sheen))
+            img = tk.PhotoImage(
+                data=pill_ppm(pw, ph, fill, edge, bg_fn, sheen))
             images[(key, pw, ph)] = img
         return img
 
@@ -681,10 +770,19 @@ def gui() -> int:
             canvas.tag_bind(tag, "<Leave>", lambda e: hover(e, False))
             canvas.tag_bind(tag, "<Button-1>", lambda _e: command())
             if primary:
+                sheen_state = {"q": -1, "t": 0.0}
                 def sheen_motion(e):
+                    import time as _time
+                    now = _time.monotonic()
+                    if now - sheen_state["t"] < 0.06:
+                        return
                     s_ = state["scale"]
                     frac = ((e.x - state["ox"]) / s_ - dx) / w
                     q = max(0, min(7, int(frac * 8)))
+                    if q == sheen_state["q"]:
+                        return
+                    sheen_state["q"] = q
+                    sheen_state["t"] = now
                     img = pill_image(f"{tag}-sheen{q}", dx, dy, w, h,
                                      ACCENT_HOVER, ACCENT_HOVER,
                                      sheen=(q + 0.5) / 8)
@@ -705,9 +803,8 @@ def gui() -> int:
             if img is None:
                 def bg_fn(px, py, dy=dy, s=s):
                     return scene_colour(800 + px / s, dy - 13 + py / s)
-                img = tk.PhotoImage(width=size, height=size)
-                img.put(render_node_rows(st, i, pulse["on"], size=size,
-                                         bg=bg_fn))
+                img = tk.PhotoImage(data=node_ppm(
+                    st, i, pulse["on"], size=size, bg=bg_fn))
                 images[key] = img
             canvas.create_image(X(800), Y(dy), image=img,
                                 anchor="center", tags="tracker")
@@ -754,11 +851,15 @@ def gui() -> int:
         state["ox"] = (w - DESIGN_W * s) / 2
         state["oy"] = (h - DESIGN_H * s) / 2
         canvas.delete("all")
-        # scene bitmap at half window size, zoomed 2x (smooth glow)
+        # scene at half resolution, zoomed 2x: glow/gradient stay
+        # smooth, render ~4x faster; disk-cached for instant relaunch
         dw, dh = round(DESIGN_W * s), round(DESIGN_H * s)
         img = images.get(("scene", dw, dh))
-        if img is None:  # full-res render is ~2.5s; cache per size
-            img = tk.PhotoImage(data=scene_ppm(dw, dh))
+        if img is None:
+            hw, hh = max(1, (dw + 1) // 2), max(1, (dh + 1) // 2)
+            img = tk.PhotoImage(data=scene_ppm_cached(hw, hh))
+            if dw > hw:
+                img = img.zoom(2, 2)
             images[("scene", dw, dh)] = img
         canvas.create_image(state["ox"], state["oy"], image=img,
                             anchor="nw")
@@ -832,12 +933,21 @@ def gui() -> int:
         resize_job["id"] = root.after(140, layout)
     root.bind("<Configure>", on_resize)
 
+    pulse_job = {"id": None}
+
     def tick():
+        pulse_job["id"] = None
+        if "active" not in tracker.states.values():
+            pulse["on"] = True
+            return
         pulse["on"] = not pulse["on"]
-        if "active" in tracker.states.values():
-            draw_tracker()
-        root.after(600, tick)
-    root.after(600, tick)
+        draw_tracker()
+        pulse_job["id"] = root.after(600, tick)
+
+    def ensure_pulse():
+        if pulse_job["id"] is None and \
+                "active" in tracker.states.values():
+            pulse_job["id"] = root.after(600, tick)
 
     def refresh_status():
         state["tools"] = tool_status()
@@ -847,6 +957,7 @@ def gui() -> int:
         def append():
             tracker.feed(msg)
             draw_tracker()
+            ensure_pulse()
             kind = classify_line(msg)
             if kind == "stage" and any(h in msg for h in _DONE_HINTS):
                 kind = "done"

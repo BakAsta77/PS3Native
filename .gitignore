@@ -27,3 +27,6 @@ output/
 # App pipeline private work dir (extracted/lifted game material).
 app/work/
 app/tools/ps3recomp/
+
+# Rendered scene bitmap cache.
+app/.cache/

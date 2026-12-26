@@ -181,3 +181,35 @@ class LiquidGlassTests(unittest.TestCase):
         # top specular: upper interior lighter than lower interior
         self.assertGreater(sum(app._rgb(plain[4][60])),
                            sum(app._rgb(plain[36][60])))
+
+
+class PerfTests(unittest.TestCase):
+    def test_scene_disk_cache_roundtrip(self):
+        import tempfile
+        from pathlib import Path
+        with tempfile.TemporaryDirectory() as d:
+            first = app.scene_ppm_cached(64, 40, d)
+            cached = list(Path(d).glob("scene-v*.ppm"))
+            self.assertEqual(len(cached), 1)
+            # corrupt-free second load returns identical bytes
+            self.assertEqual(app.scene_ppm_cached(64, 40, d), first)
+            # truncated cache is rejected and re-rendered
+            cached[0].write_bytes(first[:20])
+            self.assertEqual(app.scene_ppm_cached(64, 40, d), first)
+
+    def test_pill_sheen_smooth_no_stripes(self):
+        # adjacent columns inside pill must change gradually:
+        # no vertical stripe banding (big jumps between neighbours)
+        rows = app.pill_rows(330, 64, "#e8b34b", "#e8b34b",
+                             lambda x, y: (20, 18, 22), sheen=0.5)
+        for y in (16, 32, 48):
+            vals = [sum(app._rgb(rows[y][x])) for x in range(40, 290)]
+            jumps = [abs(b - a) for a, b in zip(vals, vals[1:])]
+            self.assertLessEqual(max(jumps), 6)
+
+    def test_pill_ppm_shape(self):
+        ppm = app.pill_ppm(80, 38, "#e8b34b", "#e8b34b",
+                           lambda x, y: (20, 18, 22))
+        self.assertTrue(ppm.startswith(b"P6\n80 38\n255\n"))
+        self.assertEqual(len(ppm),
+                         len(b"P6\n80 38\n255\n") + 80 * 38 * 3)
