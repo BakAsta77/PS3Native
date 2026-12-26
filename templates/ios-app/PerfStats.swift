@@ -45,7 +45,9 @@ final class PerfStats: ObservableObject {
 
     /// Start 2 Hz sampling against the running guest. Idempotent.
     func start(guest: GuestLoader) {
+        let changed = self.guest !== guest
         self.guest = guest
+        if changed { resetBaseline() }
         guard timer == nil else { return }
         resetBaseline()
         let t = Timer(timeInterval: 0.5, repeats: true) { [weak self] _ in
@@ -60,6 +62,12 @@ final class PerfStats: ObservableObject {
         timer = nil
         fps = 0
         cpuPercent = 0
+        gpuMilliseconds = 0
+        presentMilliseconds = 0
+        emaLock.lock()
+        gpuEMA = 0
+        presentEMA = 0
+        emaLock.unlock()
     }
 
     private func resetBaseline() {
@@ -73,6 +81,14 @@ final class PerfStats: ObservableObject {
         let now = ProcessInfo.processInfo.systemUptime
         let dt = now - lastSampleTime
         guard dt > 0.05 else { return }
+        if dt > 2 {
+            // Backgrounded/suspended: deltas span the gap and would
+            // read as nonsense FPS/CPU. Re-baseline instead.
+            resetBaseline()
+            fps = 0
+            cpuPercent = 0
+            return
+        }
 
         // FPS from published present frames; flips only as fallback
         // (flip clock ticks even when no new frame is published).
@@ -93,7 +109,8 @@ final class PerfStats: ObservableObject {
         lastFlips = flips
 
         if let cpu = Self.processCPUSeconds() {
-            cpuPercent = max(0, (cpu - lastCPUSeconds) / dt * 100)
+            cpuPercent = min(1600, max(0,
+                (cpu - lastCPUSeconds) / dt * 100))
             lastCPUSeconds = cpu
         }
         emaLock.lock()
@@ -106,7 +123,8 @@ final class PerfStats: ObservableObject {
     /// Called from GameScreenView's command-buffer completion
     /// handler (arbitrary queue): EMA of real GPU blit time.
     func recordGPU(milliseconds: Double) {
-        guard milliseconds.isFinite, milliseconds >= 0 else { return }
+        guard milliseconds.isFinite, milliseconds >= 0,
+              milliseconds <= 1000 else { return }
         emaLock.lock()
         gpuEMA = gpuEMA == 0 ? milliseconds
             : gpuEMA * 0.85 + milliseconds * 0.15
@@ -115,7 +133,8 @@ final class PerfStats: ObservableObject {
 
     /// CPU-side present cost (upload + encode) measured in draw().
     func recordPresent(milliseconds: Double) {
-        guard milliseconds.isFinite, milliseconds >= 0 else { return }
+        guard milliseconds.isFinite, milliseconds >= 0,
+              milliseconds <= 1000 else { return }
         emaLock.lock()
         presentEMA = presentEMA == 0 ? milliseconds
             : presentEMA * 0.85 + milliseconds * 0.15
@@ -160,8 +179,8 @@ struct PerfOverlayView: View {
         .shadow(color: .black.opacity(0.35), radius: 6, y: 2)
         .allowsHitTesting(false)
         .accessibilityLabel(
-            "Performance: \(Int(stats.fps)) FPS, CPU "
-            + "\(Int(stats.cpuPercent)) percent, GPU present "
+            "Performance: \(Int(min(9999, max(0, stats.fps)))) FPS, CPU "
+            + "\(Int(min(9999, max(0, stats.cpuPercent)))) percent, GPU present "
             + String(format: "%.1f", stats.gpuMilliseconds)
             + " milliseconds")
     }

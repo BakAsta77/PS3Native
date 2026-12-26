@@ -11,11 +11,13 @@ import SwiftUI
 /// today; a future Metal backend fills the same surface on the GPU
 /// and this view does not change.
 ///
-/// Upload path: one shared MTLTexture, replaceRegion only when the
-/// guest frame counter moves (1280x720x4 = 3.7 MB per published
-/// frame, shared memory on Apple silicon -- no staging copy). The
-/// guest triple-buffers, so the copy races at most with a frame two
-/// publishes later: worst case a torn frame, never a crash.
+/// Upload path: three rotating shared MTLTextures, replaceRegion
+/// only when the guest frame counter moves (1280x720x4 = 3.7 MB per
+/// published frame, shared memory on Apple silicon -- no staging
+/// copy). Rotation matters: with one texture the CPU overwrote the
+/// texture an in-flight command buffer was still sampling. The
+/// guest also triple-buffers, so the source copy races at most with
+/// a frame two publishes later: worst case a torn frame.
 struct GameScreenView: View {
     @ObservedObject var guest: GuestLoader
 
@@ -55,15 +57,32 @@ private struct GameMetalView: UIViewRepresentable {
 
     func updateUIView(_ uiView: MTKView, context: Context) {}
 
+    static func dismantleUIView(_ uiView: MTKView,
+                                coordinator: Renderer) {
+        uiView.isPaused = true
+        uiView.delegate = nil
+        coordinator.resetFrameState()
+    }
+
     final class Renderer: NSObject, MTKViewDelegate {
         private let guest: GuestLoader
         private var device: MTLDevice?
         private var commandQueue: MTLCommandQueue?
         private var pipeline: MTLRenderPipelineState?
         private var sampler: MTLSamplerState?
-        private var frameTexture: MTLTexture?
+        private var frameTextures: [MTLTexture] = []
+        private var textureIndex = 0
         private var uploadedCounter: UInt64 = 0
         private var loggedFirstFrame = false
+        private var allocFailKey = ""
+
+        func resetFrameState() {
+            frameTextures = []
+            textureIndex = 0
+            uploadedCounter = 0
+            loggedFirstFrame = false
+            allocFailKey = ""
+        }
 
         init(guest: GuestLoader) {
             self.guest = guest
@@ -113,10 +132,16 @@ private struct GameMetalView: UIViewRepresentable {
                 let library = try device.makeLibrary(source: source,
                                                      options: nil)
                 let descriptor = MTLRenderPipelineDescriptor()
-                descriptor.vertexFunction =
-                    library.makeFunction(name: "psnative_screen_vertex")
-                descriptor.fragmentFunction =
-                    library.makeFunction(name: "psnative_screen_fragment")
+                guard let vertexFn = library.makeFunction(
+                        name: "psnative_screen_vertex"),
+                      let fragmentFn = library.makeFunction(
+                        name: "psnative_screen_fragment") else {
+                    PersistentLog.shared.append(
+                        "[present] screen shader functions missing")
+                    return
+                }
+                descriptor.vertexFunction = vertexFn
+                descriptor.fragmentFunction = fragmentFn
                 descriptor.colorAttachments[0].pixelFormat = .bgra8Unorm
                 pipeline = try device.makeRenderPipelineState(
                     descriptor: descriptor)
@@ -138,14 +163,33 @@ private struct GameMetalView: UIViewRepresentable {
         func mtkView(_ view: MTKView, drawableSizeWillChange size: CGSize) {}
 
         /// Upload the newest guest frame if the counter moved.
-        /// Returns true when a texture is ready to draw.
-        private func uploadGuestFrameIfNeeded() -> Bool {
-            guard let device, let frame = guest.guestFrame() else {
-                return frameTexture != nil
+        /// Returns the texture to draw, or nil for black. A guest
+        /// that is no longer running/loaded clears the frame (no
+        /// stale image forever); a transient nil frame while
+        /// running (counter race in guestFrame()) keeps the last.
+        private func uploadGuestFrameIfNeeded() -> MTLTexture? {
+            let running: Bool
+            switch guest.status {
+            case .running, .loaded: running = true
+            default: running = false
             }
-            if frameTexture == nil
-                || frameTexture!.width != frame.width
-                || frameTexture!.height != frame.height {
+            if !running {
+                if !frameTextures.isEmpty { resetFrameState() }
+                return nil
+            }
+            guard let device, let frame = guest.guestFrame() else {
+                return frameTextures.isEmpty
+                    ? nil : frameTextures[textureIndex]
+            }
+            // Counter went backwards = new guest/session: the old
+            // uploadedCounter would suppress the new frame forever
+            // if it happened to match.
+            if frame.counter < uploadedCounter {
+                resetFrameState()
+            }
+            if frameTextures.isEmpty
+                || frameTextures[0].width != frame.width
+                || frameTextures[0].height != frame.height {
                 let descriptor = MTLTextureDescriptor
                     .texture2DDescriptor(pixelFormat: .bgra8Unorm,
                                          width: frame.width,
@@ -153,23 +197,39 @@ private struct GameMetalView: UIViewRepresentable {
                                          mipmapped: false)
                 descriptor.usage = [.shaderRead]
                 descriptor.storageMode = .shared
-                guard TextureFormats.validate(descriptor,
-                                              device: device,
-                                              log: { PersistentLog.shared.append("[present] \($0)") }),
-                      let texture = device.makeTexture(
-                        descriptor: descriptor) else {
-                    PersistentLog.shared.append(
-                        "[present] frame texture allocation failed "
-                        + "\(frame.width)x\(frame.height)")
-                    return false
+                var made: [MTLTexture] = []
+                let valid = TextureFormats.validate(
+                    descriptor, device: device,
+                    log: { PersistentLog.shared.append("[present] \($0)") })
+                if valid {
+                    for _ in 0..<3 {
+                        guard let texture = device.makeTexture(
+                            descriptor: descriptor) else { break }
+                        made.append(texture)
+                    }
                 }
-                frameTexture = texture
+                guard made.count == 3 else {
+                    // Log once per size, not every display tick.
+                    let key = "\(frame.width)x\(frame.height)"
+                    if allocFailKey != key {
+                        allocFailKey = key
+                        PersistentLog.shared.append(
+                            "[present] frame texture allocation failed "
+                            + key)
+                    }
+                    return nil
+                }
+                allocFailKey = ""
+                frameTextures = made
+                textureIndex = 0
                 uploadedCounter = 0
                 PersistentLog.shared.append(
-                    "[present] game screen texture "
-                    + "\(frame.width)x\(frame.height) bgra8")
+                    "[present] game screen textures "
+                    + "\(frame.width)x\(frame.height) bgra8 x3")
             }
-            if frame.counter != uploadedCounter, let texture = frameTexture {
+            if frame.counter != uploadedCounter {
+                textureIndex = (textureIndex + 1) % frameTextures.count
+                let texture = frameTextures[textureIndex]
                 texture.replace(
                     region: MTLRegionMake2D(0, 0, frame.width,
                                             frame.height),
@@ -184,17 +244,16 @@ private struct GameMetalView: UIViewRepresentable {
                         + "uploaded \(frame.width)x\(frame.height)")
                 }
             }
-            return frameTexture != nil
+            return frameTextures[textureIndex]
         }
 
         func draw(in view: MTKView) {
             let presentStart = ProcessInfo.processInfo.systemUptime
-            defer {
-                PerfStats.shared.recordPresent(
-                    milliseconds: (ProcessInfo.processInfo.systemUptime
-                                   - presentStart) * 1000)
-            }
             guard let commandQueue, let pipeline, let sampler,
+                  view.drawableSize.width > 0,
+                  view.drawableSize.height > 0,
+                  view.drawableSize.width.isFinite,
+                  view.drawableSize.height.isFinite,
                   let descriptor = view.currentRenderPassDescriptor,
                   let drawable = view.currentDrawable,
                   let commandBuffer = commandQueue.makeCommandBuffer()
@@ -202,11 +261,14 @@ private struct GameMetalView: UIViewRepresentable {
             descriptor.colorAttachments[0].clearColor =
                 MTLClearColor(red: 0, green: 0, blue: 0, alpha: 1)
 
-            let haveFrame = uploadGuestFrameIfNeeded()
+            let frameTexture = uploadGuestFrameIfNeeded()
             guard let encoder = commandBuffer
                 .makeRenderCommandEncoder(descriptor: descriptor)
-            else { return }
-            if haveFrame, let texture = frameTexture {
+            else {
+                commandBuffer.commit()
+                return
+            }
+            if let texture = frameTexture {
                 // Letterbox: fit the guest aspect into the drawable.
                 let drawableSize = view.drawableSize
                 let guestAspect = Double(texture.width)
@@ -245,6 +307,10 @@ private struct GameMetalView: UIViewRepresentable {
                 }
             }
             commandBuffer.commit()
+            // Only count presents that actually presented.
+            PerfStats.shared.recordPresent(
+                milliseconds: (ProcessInfo.processInfo.systemUptime
+                               - presentStart) * 1000)
         }
     }
 }

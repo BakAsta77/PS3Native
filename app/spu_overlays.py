@@ -34,13 +34,13 @@ _NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 OVERLAY_TOOLS = ["extract_jobmods.py", "lift_jobmods.py",
                  "spu_lifter.py", "wrap_spu_elf.py"]
 REGISTRY_NAME = "spu_audio_overlays.c"
-TITLE_ID_RE = re.compile(r"^[A-Z]{4}[0-9]{5}$")
+TITLE_ID_RE = re.compile(r"[A-Z]{4}[0-9]{5}")  # fullmatch
 
 
 def _check_title_id(title_id: str) -> str:
     # title_id becomes a C symbol prefix; anything else is code
     # injection into the generated registry, not a title.
-    if not TITLE_ID_RE.match(str(title_id)):
+    if not TITLE_ID_RE.fullmatch(str(title_id)):
         raise ValueError(f"invalid title id: {title_id!r}")
     return title_id
 
@@ -75,7 +75,14 @@ def find_engine_modules(elf: bytes) -> list[tuple[int, int]]:
                         and h + size <= len(blob):
                     out.append((vaddr + h, size))
             idx = blob.find(b"\xc0\xde\xc0\xde", idx + 4)
-    return sorted(out)
+    # Dedupe identical/overlapping hits (same module in two PT_LOADs
+    # would register twice).
+    uniq = []
+    for ea, size in sorted(set(out)):
+        if any(ea < e2 + s2 and e2 < ea + size for e2, s2 in uniq):
+            continue
+        uniq.append((ea, size))
+    return uniq
 
 
 def sdata_archives(usrdir: Path) -> list[Path]:
@@ -97,7 +104,8 @@ def _hash_file(h, path: Path) -> None:
 
 
 def overlay_fingerprint(elf: Path, usrdir: Path,
-                        tools_root: Path | None) -> str:
+                        tools_root: Path | None,
+                        title_id: str = "") -> str:
     """Content fingerprint of every overlay input.
 
     Name+size alone let a same-size replacement archive/ELF keep a
@@ -105,6 +113,7 @@ def overlay_fingerprint(elf: Path, usrdir: Path,
     PAA archive costs seconds of sequential read, not memory).
     """
     h = hashlib.sha256()
+    h.update(f"overlay-v2:{title_id}\0".encode())
     _hash_file(h, elf)
     for arc in sdata_archives(usrdir):
         _hash_file(h, arc)
@@ -134,17 +143,61 @@ def _run(argv, log, cancel_token=None) -> subprocess.CompletedProcess:
     if cancel_token is not None:
         return cancel_token.run([str(a) for a in argv])
     return subprocess.run([str(a) for a in argv], capture_output=True,
-                          text=True, creationflags=_NO_WINDOW)
+                          text=True, encoding="utf-8",
+                          errors="replace", creationflags=_NO_WINDOW)
 
 
-def _swap_dir(staged: Path, dest: Path) -> None:
-    """Replace dest with staged (same filesystem), removing the old."""
+def _swap_dir(staged: Path, dest: Path) -> Path | None:
+    """Replace dest with staged; return backup of old dest (or None).
+
+    Caller deletes the backup once the whole update (dir + registry)
+    has landed, or rolls back with _rollback_dir on failure -- the
+    old code deleted the backup immediately, so a crash/failure
+    between dir swap and registry replace left a mismatched pair.
+    """
     old = dest.with_name(dest.name + ".old")
-    shutil.rmtree(old, ignore_errors=True)
-    if dest.exists():
+    if old.is_symlink() or old.is_file():
+        old.unlink()
+    else:
+        shutil.rmtree(old, ignore_errors=True)
+    backup = None
+    if dest.exists() or dest.is_symlink():
         dest.replace(old)
-    staged.replace(dest)
-    shutil.rmtree(old, ignore_errors=True)
+        backup = old
+    try:
+        staged.replace(dest)
+    except BaseException:
+        if backup is not None:
+            backup.replace(dest)
+        raise
+    return backup
+
+
+def _rollback_dir(dest: Path, backup: Path | None) -> None:
+    shutil.rmtree(dest, ignore_errors=True)
+    if dest.is_symlink() or dest.is_file():
+        dest.unlink(missing_ok=True)
+    if backup is not None and backup.exists():
+        backup.replace(dest)
+
+
+def _write_atomic(path: Path, text: str) -> None:
+    tmp = path.with_name(f".{path.name}.new")
+    tmp.write_text(text, encoding="utf-8")
+    tmp.replace(path)
+
+
+def _valid_jobmod(raw: bytes) -> bool:
+    if not 0x30 <= len(raw) <= 0x40000:
+        return False
+    if raw[0x20:0x24] != b"\xc0\xde\xc0\xde":
+        return False
+    entry_off, image = struct.unpack_from(">II", raw, 0x10)
+    base = struct.unpack_from(">I", raw, 0x28)[0]
+    return (0x30 <= entry_off < len(raw)
+            and image - 32 == len(raw)
+            and base % 16 == 0 and 0 < base
+            and base + len(raw) <= 0x40000)
 
 
 def lift_overlays(tools_root: Path | None, elf: Path, usrdir: Path,
@@ -152,16 +205,19 @@ def lift_overlays(tools_root: Path | None, elf: Path, usrdir: Path,
                   cancel_token=None) -> dict:
     """Produce spu/spu_audio_overlays.c + lifted overlay sources.
 
-    Returns {modules, source, registry}. Never raises for missing
-    tools/modules.  Lifts run into staging dirs and are swapped in
-    only on success: a failed re-lift (tools missing, lifter error)
-    preserves the previous good registry + TUs instead of silently
-    overwriting them with an empty registry, and stale TUs from an
-    earlier module set never mix into a new one.  The empty
-    registry is written only when no modules exist at all (then
-    stale overlay TUs are removed too) or nothing was there before.
+    Engine-embedded, PAA-archive and SDATA modules are ALL lifted
+    (the old elif chain let engine modules shadow archive/SDATA
+    ones) into per-mode subdirs with distinct symbol prefixes; the
+    registry wrapper calls each mode's register function.
+
+    Lifts stage into a fresh tree and swap in only when every mode
+    validates (registry defines the expected symbol, sources exist
+    and are non-empty): a failed re-lift preserves the previous good
+    registry + TUs instead of silently overwriting them with an
+    empty/partial registry.
     """
     _check_title_id(title_id)
+    lift_dir = Path(lift_dir)
     spu_dir = lift_dir / "spu"
     spu_dir.mkdir(parents=True, exist_ok=True)
     registry = spu_dir / REGISTRY_NAME
@@ -178,104 +234,174 @@ def lift_overlays(tools_root: Path | None, elf: Path, usrdir: Path,
     if paa_archives(usrdir):
         log(f"[lift:spu-overlays] PAA archive scan: "
             f"{len(arc_mods)} job module(s) inside archive entries")
-    info = {"modules": len(modules), "source": "none",
-            "registry": str(registry)}
+    info = {"modules": 0, "source": "none", "registry": str(registry)}
     tools_ok = tools_root is not None and all(
-        (tools_root / "tools" / n).is_file() for n in OVERLAY_TOOLS)
+        (tools_root / "tools" / n).is_file()
+        and not (tools_root / "tools" / n).is_symlink()
+        for n in OVERLAY_TOOLS)
     has_modules = bool(modules or archives or arc_mods)
-    staged_out = lift_dir / "spu-overlays.new"
-    staged_registry = spu_dir / (REGISTRY_NAME + ".new")
-    staged_jobmods = lift_dir / "jobmods.new"
 
-    def run_lift(extra_args) -> bool:
-        shutil.rmtree(staged_out, ignore_errors=True)
-        staged_registry.unlink(missing_ok=True)
-        proc = _run([sys.executable,
-                     tools_root / "tools" / "lift_jobmods.py",
-                     *extra_args, "--out", staged_out,
-                     "--register", staged_registry,
-                     "--symbol-prefix", prefix], log, cancel_token)
-        if proc.returncode == 0 and staged_registry.is_file():
-            _swap_dir(staged_out, lift_dir / "spu-overlays")
-            staged_registry.replace(registry)
-            return True
-        log("[lift:spu-overlays] WARNING overlay lift failed:\n"
-            f"{(proc.stderr or proc.stdout)[-2000:]}")
-        shutil.rmtree(staged_out, ignore_errors=True)
-        staged_registry.unlink(missing_ok=True)
-        return False
-
-    if has_modules and not tools_ok:
+    if not has_modules:
+        log("[lift:spu-overlays] no engine/SDATA overlay modules; "
+            "empty registry (interpreter fallback)")
+        shutil.rmtree(lift_dir / "spu-overlays", ignore_errors=True)
+        _write_atomic(registry, empty_registry(title_id))
+        return info
+    if not tools_ok:
         log("[lift:spu-overlays] WARNING overlay modules present but "
             "bundled ps3recomp overlay tools missing "
             f"({', '.join(OVERLAY_TOOLS)}); interpreter fallback only")
-    elif modules:
-        if run_lift(["--engine-elf", elf]):
-            info["source"] = "engine-elf"
-            log(f"[lift:spu-overlays] {len(modules)} engine module(s) "
-                f"lifted -> {REGISTRY_NAME}")
-            return info
-    elif arc_mods:
-        shutil.rmtree(staged_jobmods, ignore_errors=True)
-        staged_jobmods.mkdir(parents=True)
-        for raw in arc_mods:
-            entry_off = struct.unpack_from(">I", raw, 0x10)[0]
-            name = (f"jobmod_{hashlib.sha1(raw).hexdigest()[:12]}"
-                    f"_e{entry_off:04X}.bin")
-            (staged_jobmods / name).write_bytes(raw)
-        ok = run_lift(["--jobmods", staged_jobmods])
-        shutil.rmtree(staged_jobmods, ignore_errors=True)
-        if ok:
-            info.update(modules=len(arc_mods), source="paa-archive")
-            log(f"[lift:spu-overlays] {len(arc_mods)} archive module(s) "
-                f"lifted -> {REGISTRY_NAME}")
-            return info
-    elif archives:
-        shutil.rmtree(staged_jobmods, ignore_errors=True)
-        proc = _run([sys.executable,
-                     tools_root / "tools" / "extract_jobmods.py",
-                     "--usrdir", usrdir, "--out", staged_jobmods],
-                    log, cancel_token)
-        bins = sorted(staged_jobmods.glob("*.bin")) \
-            if staged_jobmods.is_dir() else []
-        ok = bool(proc.returncode == 0 and bins
-                  and run_lift(["--jobmods", staged_jobmods]))
-        shutil.rmtree(staged_jobmods, ignore_errors=True)
-        if ok:
-            info.update(modules=len(bins), source="sdata")
-            log(f"[lift:spu-overlays] {len(bins)} SDATA module(s) "
-                f"lifted -> {REGISTRY_NAME}")
-            return info
-        log("[lift:spu-overlays] WARNING SDATA overlay extraction "
-            "produced no lifted modules")
-    else:
-        log("[lift:spu-overlays] no engine/SDATA overlay modules; "
-            "empty registry (interpreter fallback)")
-        # Genuinely nothing to lift: stale TUs must not keep being
-        # compiled against the empty registry.
-        shutil.rmtree(lift_dir / "spu-overlays", ignore_errors=True)
-        registry.write_text(empty_registry(title_id), encoding="utf-8")
-        return info
+        return _preserve_or_empty(registry, title_id, info, log)
 
-    # Failure with modules present: keep any previous non-empty
-    # registry (a transient tool/lifter failure must not silently
-    # regress a working build to interpreter-only).
-    if registry.is_file() and registry.read_text(
-            encoding="utf-8", errors="ignore") != empty_registry(title_id):
+    staged_root = lift_dir / "spu-overlays.new"
+    shutil.rmtree(staged_root, ignore_errors=True)
+    staged_root.mkdir(parents=True)
+    staged_jobmods = lift_dir / "jobmods.new"
+    modes: list[tuple[str, int]] = []  # (mode, module count)
+    failures: list[str] = []
+
+    def run_lift(mode: str, extra_args, count: int) -> bool:
+        out = staged_root / mode
+        reg = staged_root / f"{mode}-register.c"
+        mode_prefix = f"{prefix}_{mode}"
+        proc = _run([sys.executable,
+                     tools_root / "tools" / "lift_jobmods.py",
+                     *extra_args, "--out", out,
+                     "--register", reg,
+                     "--symbol-prefix", mode_prefix], log, cancel_token)
+        ok = proc.returncode == 0 and reg.is_file() and not reg.is_symlink()
+        if ok:
+            text = reg.read_text(encoding="utf-8", errors="replace")
+            srcs = sorted(out.glob("*/spu_recomp.c")) if out.is_dir() else []
+            ok = (f"void {mode_prefix}_jobmods_register_all" in text
+                  and bool(srcs)
+                  and all(s.is_file() and not s.is_symlink()
+                          and s.stat().st_size > 0 for s in srcs))
+            manifest = out / "jobmods_manifest.json"
+            if ok and manifest.is_file():
+                try:
+                    import json as _json
+                    entries = _json.loads(manifest.read_text(
+                        encoding="utf-8", errors="replace"))
+                    ok = isinstance(entries, list) and bool(entries)
+                except ValueError:
+                    ok = False
+        if not ok:
+            failures.append(mode)
+            log(f"[lift:spu-overlays] WARNING {mode} overlay lift "
+                f"failed/invalid:\n"
+                f"{(proc.stderr or proc.stdout or '')[-2000:]}")
+            return False
+        modes.append((mode, count))
+        return True
+
+    try:
+        if modules:
+            run_lift("engine", ["--engine-elf", elf], len(modules))
+        if arc_mods:
+            shutil.rmtree(staged_jobmods, ignore_errors=True)
+            staged_jobmods.mkdir(parents=True)
+            for raw in arc_mods:
+                entry_off = struct.unpack_from(">I", raw, 0x10)[0]
+                name = (f"jobmod_{hashlib.sha1(raw).hexdigest()[:12]}"
+                        f"_e{entry_off:04X}.bin")
+                (staged_jobmods / name).write_bytes(raw)
+            run_lift("paa", ["--jobmods", staged_jobmods], len(arc_mods))
+            shutil.rmtree(staged_jobmods, ignore_errors=True)
+        if archives:
+            shutil.rmtree(staged_jobmods, ignore_errors=True)
+            proc = _run([sys.executable,
+                         tools_root / "tools" / "extract_jobmods.py",
+                         "--usrdir", usrdir, "--out", staged_jobmods],
+                        log, cancel_token)
+            bins = sorted(staged_jobmods.glob("*.bin")) \
+                if staged_jobmods.is_dir() else []
+            valid = []
+            for b in bins:
+                if b.is_symlink() or not b.is_file() \
+                        or b.stat().st_size > 0x40000:
+                    log(f"[lift:spu-overlays] WARNING ignoring "
+                        f"invalid extracted jobmod {b.name}")
+                    continue
+                if _valid_jobmod(b.read_bytes()):
+                    valid.append(b)
+                else:
+                    log(f"[lift:spu-overlays] WARNING ignoring "
+                        f"non-jobmod extract {b.name}")
+                    b.unlink()
+            if proc.returncode == 0 and valid:
+                run_lift("sdata", ["--jobmods", staged_jobmods],
+                         len(valid))
+            else:
+                failures.append("sdata")
+                log("[lift:spu-overlays] WARNING SDATA overlay "
+                    "extraction produced no valid lifted modules")
+            shutil.rmtree(staged_jobmods, ignore_errors=True)
+    except BaseException:
+        shutil.rmtree(staged_root, ignore_errors=True)
+        shutil.rmtree(staged_jobmods, ignore_errors=True)
+        raise
+
+    if failures or not modes:
+        # Partial success would silently drop the failed mode's
+        # modules; preserve the previous complete set instead.
+        shutil.rmtree(staged_root, ignore_errors=True)
+        return _preserve_or_empty(registry, title_id, info, log)
+
+    wrapper = ["/* Generated by PS3Native: overlay registry wrapper. */"]
+    for mode, _count in modes:
+        wrapper.append(
+            f"void {prefix}_{mode}_jobmods_register_all(void);")
+    wrapper.append(f"void {prefix}_jobmods_register_all(void) {{")
+    for mode, _count in modes:
+        wrapper.append(f"    {prefix}_{mode}_jobmods_register_all();")
+    wrapper.append("}")
+    # Mode register TUs live inside the swapped tree; move them to
+    # <mode>/register.c so overlay_sources picks them up.
+    for mode, _count in modes:
+        (staged_root / f"{mode}-register.c").replace(
+            staged_root / mode / "register.c")
+    backup = _swap_dir(staged_root, lift_dir / "spu-overlays")
+    try:
+        _write_atomic(registry, "\n".join(wrapper) + "\n")
+    except BaseException:
+        _rollback_dir(lift_dir / "spu-overlays", backup)
+        raise
+    if backup is not None:
+        shutil.rmtree(backup, ignore_errors=True)
+    info["modules"] = sum(c for _m, c in modes)
+    info["source"] = "+".join(
+        {"engine": "engine-elf", "paa": "paa-archive"}.get(m, m)
+        for m, _c in modes)
+    log(f"[lift:spu-overlays] {info['modules']} module(s) lifted "
+        f"({info['source']}) -> {REGISTRY_NAME}")
+    return info
+
+
+def _preserve_or_empty(registry: Path, title_id: str, info: dict,
+                       log) -> dict:
+    if registry.is_file() and not registry.is_symlink() \
+            and registry.stat().st_size <= 16 * 1024 * 1024 \
+            and registry.read_text(encoding="utf-8", errors="replace") \
+            != empty_registry(title_id):
         info["source"] = "preserved-existing"
         log("[lift:spu-overlays] WARNING keeping previous overlay "
             "registry; fix the failure above and rebuild to refresh it")
         return info
-    registry.write_text(empty_registry(title_id), encoding="utf-8")
+    _write_atomic(registry, empty_registry(title_id))
     return info
 
 
 def overlay_sources(lift_dir: Path) -> list[Path]:
-    """Lifted overlay TUs + registry, appended after workload sources
-    so existing object indices/cache stay stable."""
-    out = lift_dir / "spu-overlays"
-    srcs = sorted(out.glob("*/spu_recomp.c")) if out.is_dir() else []
-    registry = lift_dir / "spu" / REGISTRY_NAME
+    """Lifted overlay TUs + per-mode register TUs + wrapper registry."""
+    out = Path(lift_dir) / "spu-overlays"
+    srcs: list[Path] = []
+    if out.is_dir():
+        srcs = sorted(out.glob("*/*/spu_recomp.c"))
+        srcs += sorted(out.glob("*/register.c"))
+        if not srcs:  # pre-v2 layout (preserved existing tree)
+            srcs = sorted(out.glob("*/spu_recomp.c"))
+    registry = Path(lift_dir) / "spu" / REGISTRY_NAME
     return srcs + ([registry] if registry.is_file() else [])
 
 
@@ -289,34 +415,67 @@ def overlay_sources(lift_dir: Path) -> list[Path]:
 # but other PAA titles may stream job modules from the archive, so
 # scan generically and lift whatever is actually there.
 
+MAX_PAA_INDEX_BYTES = 64 * 1024 * 1024
+MAX_PAA_ENTRIES = 1_000_000
+MAX_ARCHIVE_MODULES = 4096
+
+
 def parse_paa_index(data: bytes) -> list[tuple[str, int, int]]:
     """[(name, size, archive_offset)] or [] if not a PAA index."""
-    if len(data) < 0x20 or data[:4] != b"PAA\x00":
+    if len(data) < 0x20 or len(data) > MAX_PAA_INDEX_BYTES \
+            or data[:4] != b"PAA\x00":
         return []
     _ver, count, header, offsets_at = struct.unpack_from(">IIII", data, 4)
-    if not count or count > 1_000_000 or header < 0x20 \
-            or offsets_at + count * 4 > len(data) \
-            or header + count * 16 > offsets_at:
+    if not count or count > MAX_PAA_ENTRIES or header < 0x20 \
+            or offsets_at < header + count * 16 \
+            or offsets_at + count * 4 > len(data):
         return []
+    names_at = offsets_at + count * 4
     out = []
+    seen_names = set()
     for i in range(count):
         name_off, size = struct.unpack_from(">II", data, header + i * 16)
         offset = struct.unpack_from(">I", data, offsets_at + i * 4)[0]
-        if name_off >= len(data) or size > 0x40000000:
+        if name_off < names_at or name_off >= len(data) \
+                or size > 0x40000000:
             return []
         end = data.find(b"\x00", name_off, min(len(data), name_off + 512))
-        if end < 0:
+        if end < 0 or end == name_off:
             return []
         try:
             name = data[name_off:end].decode("ascii")
         except UnicodeDecodeError:
             return []
+        if name in seen_names or "\\" in name \
+                or any(part in ("", ".", "..") for part in name.split("/")) \
+                or any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in name):
+            return []
+        seen_names.add(name)
         out.append((name, size, offset))
     return out
 
 
-def paa_archives(usrdir: Path) -> list[tuple[Path, Path]]:
-    """(index, archive) pairs: X.BIN with PAA magic + sibling X.ARC."""
+def _read_paa_index(path: Path) -> list[tuple[str, int, int]]:
+    """Capped index read: magic checked before reading the file.
+
+    USRDIR .BIN files can be gigabytes (EBOOT.BIN!); read_bytes()
+    on every one, repeatedly, was an unbounded allocation.
+    """
+    try:
+        if path.is_symlink() or not path.is_file() \
+                or path.stat().st_size > MAX_PAA_INDEX_BYTES:
+            return []
+        with path.open("rb") as handle:
+            if handle.read(4) != b"PAA\x00":
+                return []
+            handle.seek(0)
+            return parse_paa_index(handle.read(MAX_PAA_INDEX_BYTES + 1))
+    except OSError:
+        return []
+
+
+def _paa_pairs(usrdir: Path):
+    """[(index, archive, entries)] parsed once per call."""
     if not usrdir.is_dir():
         return []
     pairs = []
@@ -325,40 +484,49 @@ def paa_archives(usrdir: Path) -> list[tuple[Path, Path]]:
             arc = idx.with_suffix(".ARC")
             if not arc.is_file():
                 arc = idx.with_suffix(".arc")
-            if arc.is_file() and parse_paa_index(idx.read_bytes()):
-                pairs.append((idx, arc))
+            if arc.is_file() and not arc.is_symlink():
+                entries = _read_paa_index(idx)
+                if entries:
+                    pairs.append((idx, arc, entries))
     return pairs
+
+
+def paa_archives(usrdir: Path) -> list[tuple[Path, Path]]:
+    """(index, archive) pairs: X.BIN with PAA magic + sibling X.ARC."""
+    return [(idx, arc) for idx, arc, _e in _paa_pairs(usrdir)]
 
 
 def archive_modules(usrdir: Path) -> list[bytes]:
     """C0DEC0DE job-module images stored inside PAA archive entries."""
     mods = []
     seen = set()
-    for idx, arc in paa_archives(usrdir):
-        entries = parse_paa_index(idx.read_bytes())
+    for _idx, arc, entries in _paa_pairs(usrdir):
         with arc.open("rb") as handle:
             arc_size = arc.stat().st_size
             for _name, size, offset in entries:
+                if len(mods) >= MAX_ARCHIVE_MODULES:
+                    return mods
                 if size < 0x30 or size > 0x40000 \
-                        or offset + size > arc_size:
+                        or offset > arc_size or size > arc_size - offset:
                     continue
                 handle.seek(offset)
                 blob = handle.read(size)
+                if len(blob) != size:
+                    continue
                 at = blob.find(b"\xc0\xde\xc0\xde")
-                while at != -1:
+                while at != -1 and len(mods) < MAX_ARCHIVE_MODULES:
                     h = at - 0x20
-                    if h >= 0 and h % 16 == 0 and h + 0x2C <= len(blob) \
-                            and struct.unpack_from(
-                                ">I", blob, h + 0x28)[0] == 0x4000:
+                    if h >= 0 and h % 16 == 0 and h + 0x2C <= len(blob):
                         entry_off, image = struct.unpack_from(
                             ">II", blob, h + 0x10)
                         mod_size = image - 32
-                        if 0x30 <= entry_off < mod_size \
+                        if 0x30 <= mod_size <= 0x40000 \
                                 and h + mod_size <= len(blob):
                             raw = blob[h:h + mod_size]
-                            digest = hashlib.sha1(raw).digest()
-                            if digest not in seen:
-                                seen.add(digest)
-                                mods.append(raw)
+                            if _valid_jobmod(raw):
+                                digest = hashlib.sha1(raw).digest()
+                                if digest not in seen:
+                                    seen.add(digest)
+                                    mods.append(raw)
                     at = blob.find(b"\xc0\xde\xc0\xde", at + 4)
     return mods

@@ -28,20 +28,27 @@ class PersistentLogTests(unittest.TestCase):
 
     def test_shell_append_flushes(self):
         # O_APPEND: shell + guest writes land atomically at EOF and
-        # cannot overwrite each other; seek+write+synchronize per line.
+        # cannot overwrite each other (no seek needed); direct
+        # write loop (FileHandle.write can short-write silently)
+        # + fsync per line.
         self.assertIn("O_WRONLY | O_CREAT | O_APPEND", LOG)
-        self.assertIn("handle.seekToEnd()", LOG)
-        self.assertIn("handle.write(contentsOf: data)", LOG)
-        self.assertIn("handle.synchronize()", LOG)
+        self.assertIn("Darwin.write(fd,", LOG)
+        self.assertIn("errno == EINTR", LOG)
+        self.assertIn("fsync(fd)", LOG)
 
     def test_guest_streams_redirected_unbuffered(self):
         self.assertIn("dup2(fd, STDOUT_FILENO)", LOG)
         self.assertIn("dup2(fd, STDERR_FILENO)", LOG)
         self.assertIn("setvbuf(stdout, nil, _IONBF, 0)", LOG)
         self.assertIn("setvbuf(stderr, nil, _IONBF, 0)", LOG)
-        # Redirect happens at PLAY (and runEntry), before entry runs.
+        # Redirect happens once, in play(), before the entry runs;
+        # runEntry() delegates to play() so it inherits it.
         self.assertEqual(
-            GUEST.count("PersistentLog.shared.redirectStandardStreams()"), 2)
+            GUEST.count("PersistentLog.shared.redirectStandardStreams()"), 1)
+        self.assertRegex(GUEST, r"func runEntry\(\) \{[^}]*play\(\)")
+        self.assertLess(
+            GUEST.index("PersistentLog.shared.redirectStandardStreams()"),
+            GUEST.index("let code = fn()"))
 
     def test_rotation_cap_keeps_old(self):
         self.assertIn("5 * 1024 * 1024", LOG)

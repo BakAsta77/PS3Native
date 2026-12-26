@@ -25,6 +25,7 @@ class FastCompileTests(unittest.TestCase):
         clang.write_text(
             "#!/usr/bin/env python3\n"
             "import pathlib,sys,time\n"
+            "sys.exit(print('fake clang 1.0')) if '--version' in sys.argv else None\n"
             f"pathlib.Path({str(count)!r}).open('a').write('x\\n')\n"
             "time.sleep(0.05)\n"
             "out=sys.argv[sys.argv.index('-o')+1]\n"
@@ -33,6 +34,7 @@ class FastCompileTests(unittest.TestCase):
         lld.write_text(
             "#!/usr/bin/env python3\n"
             "import pathlib,sys\n"
+            "sys.exit(print('fake lld 1.0')) if '--version' in sys.argv else None\n"
             "out=sys.argv[sys.argv.index('-o')+1]\n"
             "pathlib.Path(out).write_bytes(b'dylib')\n")
         clang.chmod(0o755); lld.chmod(0o755)

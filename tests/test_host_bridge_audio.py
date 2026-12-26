@@ -29,8 +29,14 @@ class HostBridgeAudioTests(unittest.TestCase):
 
     def test_render_block_non_interleaved_channels(self):
         self.assertIn("abl.count >= 2", BRIDGE)
-        self.assertIn("outL[i] = ring[at * 2]", BRIDGE)
-        self.assertIn("outR[i] = ring[at * 2 + 1]", BRIDGE)
+        # Deinterleave via locals so untrusted guest samples are
+        # sanitised (finite + clamped) before reaching the mixer.
+        self.assertIn("let l = ring[at * 2], r = ring[at * 2 + 1]",
+                      BRIDGE)
+        self.assertIn("outL[i] = l.isFinite ? max(-1, min(1, l)) : 0",
+                      BRIDGE)
+        self.assertIn("outR[i] = r.isFinite ? max(-1, min(1, r)) : 0",
+                      BRIDGE)
 
     def test_failure_is_silent_not_fatal(self):
         # audioReady cleared up front and on catch; failure logs.

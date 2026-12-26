@@ -55,9 +55,12 @@ STAGES = ["inspect", "extract", "verify", "decrypt", "lift",
 STAGE_LABELS = {s: s.capitalize() for s in STAGES}
 # Log fragments that mean "this stage just finished" even before the
 # next stage's first line arrives.
-_DONE_HINTS = ("already done", "up to date", "skipping", "match",
-               "ready", "files,", "source file(s)", "done:")
-_STAGE_RE = re.compile(r"^\[(\w+)\]")
+# Exact completion phrases only: bare "match"/"ready" marked a
+# stage done on "hash mismatch"/"not ready" lines.
+_DONE_HINTS = ("already done", "up to date", "hash(es) match",
+               "EBOOT.elf ready", "guest source file(s)", "done:",
+               "files,")
+_STAGE_RE = re.compile(r"^\[(\w+)(?::[^\]]*)?\]")
 
 
 def parse_stage(line: str) -> str | None:
@@ -113,6 +116,11 @@ class StageTracker:
             self.states = {s: "done" for s in STAGES}
             self.current = None
             return dict(self.states)
+        if line.strip().startswith("[cancel]"):
+            target = self.current or self._first_unfinished()
+            if target:
+                self.states[target] = "blocked"
+            return dict(self.states)
         stage = parse_stage(line)
         if stage is None:
             return dict(self.states)
@@ -146,6 +154,7 @@ def tool_status() -> list[tuple[str, bool, str]]:
         try:
             node_ver = subprocess.run(
                 [node, "--version"], capture_output=True, text=True,
+                encoding="utf-8", errors="replace",
                 timeout=5, creationflags=_NO_WINDOW).stdout.strip()
         except Exception:
             node_ver = ""
@@ -256,26 +265,90 @@ def render_node_rows(state: str, index: int, pulse_on: bool = True,
     return rows
 
 
+def profile_choices(profiles_dir: Path | None = None) -> list[Path]:
+    """Valid profile JSONs available to pick from."""
+    profiles_dir = Path(profiles_dir) if profiles_dir else ROOT / "profiles"
+    if not profiles_dir.is_dir():
+        return []
+    out = []
+    sys.path.insert(0, str(ROOT / "tools"))
+    try:
+        from validate_profile import validate as _validate
+    except Exception:
+        return sorted(profiles_dir.glob("*.json"))
+    for path in sorted(profiles_dir.glob("*.json")):
+        if path.is_file() and not path.is_symlink() and not _validate(path):
+            out.append(path)
+    return out
+
+
+def profile_for_title(title_id: str,
+                      profiles_dir: Path | None = None) -> Path | None:
+    """The single profile matching title_id, or None."""
+    matches = []
+    for path in profile_choices(profiles_dir):
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if data.get("titleId") == title_id:
+            matches.append(path)
+    return matches[0] if len(matches) == 1 else None
+
+
 def run_cli(argv: list[str]) -> int:
     if argv and argv[0] == "doctor":
+        if len(argv) > 1:
+            print("usage: ps3native_app.py doctor")
+            return 2
         print(json.dumps(guest_build.doctor(), indent=2))
         return 0
     if argv and argv[0] == "build":
-        # build <iso> [profile] -- full pipeline, resumable
-        if len(argv) < 2:
-            print("usage: ps3native_app.py build <game.iso> [profile.json]")
+        # build <iso> [profile.json | --profile profile.json]
+        args = argv[1:]
+        profile = None
+        if "--profile" in args:
+            at = args.index("--profile")
+            if at + 1 >= len(args):
+                print("usage: ps3native_app.py build <game.iso> "
+                      "[profile.json | --profile profile.json]")
+                return 2
+            profile = Path(args[at + 1])
+            args = args[:at] + args[at + 2:]
+        if len(args) < 1 or len(args) > 2 or (profile and len(args) > 1):
+            print("usage: ps3native_app.py build <game.iso> "
+                  "[profile.json | --profile profile.json]")
+            return 2
+        if profile is None and len(args) == 2:
+            profile = Path(args[1])
+        if profile is not None and not profile.is_file():
+            print(f"ERROR: profile not found: {profile}")
             return 2
         import pipeline
-        if len(argv) > 3:
-            print("usage: ps3native_app.py build <game.iso> [profile.json]")
-            return 2
-        profile = Path(argv[2]) if len(argv) > 2 else ROOT / "profiles" / "BLES00758.json"
+        if profile is None:
+            # Pick by the ISO's own title ID instead of assuming one
+            # hardcoded title; ambiguous/none is an explicit error.
+            try:
+                import ps3native_builder as _b
+                title = _b.inspect_iso(Path(args[0])).get(
+                    "detectedTitleId")
+            except Exception as exc:
+                print(f"BLOCKED: ISO inspection failed: {exc}")
+                return 1
+            profile = profile_for_title(title) if title else None
+            if profile is None:
+                print(f"BLOCKED: no unique profile for title "
+                      f"{title!r}; pass one: build <iso> <profile.json>")
+                return 1
         try:
             manifest = pipeline.build_game(
-                Path(argv[1]), profile,
+                Path(args[0]), profile,
                 APP_DIR / "work", APP_DIR / "output")
         except pipeline.PipelineBlocked as exc:
             print(f"BLOCKED: {exc}")
+            return 1
+        except (ValueError, OSError, RuntimeError) as exc:
+            print(f"ERROR: {exc}")
             return 1
         print(json.dumps(manifest, indent=2))
         return 0
@@ -284,14 +357,18 @@ def run_cli(argv: list[str]) -> int:
             print("usage: ps3native_app.py demo [output.dylib]")
             return 2
         out = Path(argv[1]) if len(argv) > 1 else APP_DIR / "output" / "guest.dylib"
-        guest_build.compile_guest([APP_DIR / "demo" / "guest_demo.c"], out)
+        try:
+            guest_build.compile_guest(
+                [APP_DIR / "demo" / "guest_demo.c"], out)
+        except (ValueError, OSError, RuntimeError) as exc:
+            print(f"ERROR: {exc}")
+            return 1
         return 0
     if argv:
         print("usage: ps3native_app.py [doctor | demo [out] | "
               "build <game.iso> [profile.json]]")
         return 2
     return gui()
-
 
 def _blend(a, b, t):
     return tuple(round(a[i] + (b[i] - a[i]) * t) for i in range(3))
@@ -564,6 +641,40 @@ def scene_ppm(w=1280, h=800):
     return b"P6\n%d %d\n255\n" % (w, h) + _scene_bytes(w, h)
 
 
+_CACHE_MAX_BYTES = 64 * 1024 * 1024
+_CACHE_MAX_FILES = 128
+
+
+def _prune_cache(cache_dir: Path) -> None:
+    """Bound disk cache: oldest PPMs out beyond file/byte caps."""
+    try:
+        files = sorted(
+            (f for f in cache_dir.glob("*.ppm") if f.is_file()),
+            key=lambda f: f.stat().st_mtime)
+    except OSError:
+        return
+    total = sum(f.stat().st_size for f in files)
+    while files and (len(files) > _CACHE_MAX_FILES
+                     or total > _CACHE_MAX_BYTES):
+        victim = files.pop(0)
+        total -= victim.stat().st_size
+        victim.unlink(missing_ok=True)
+
+
+def _read_cache_file(path: Path, expected_len: int | None = None):
+    try:
+        if path.is_symlink() or not path.is_file():
+            return None
+        size = path.stat().st_size
+        if size > _CACHE_MAX_BYTES:
+            return None
+        if expected_len is not None and size != expected_len:
+            return None
+        return path.read_bytes()
+    except OSError:
+        return None
+
+
 def scene_ppm_cached(w, h, cache_dir=None):
     """Scene PPM, disk-cached in app/.cache keyed by size+version.
 
@@ -573,21 +684,21 @@ def scene_ppm_cached(w, h, cache_dir=None):
     if not (1 <= w <= 8192 and 1 <= h <= 8192):
         raise ValueError(f"scene size out of range: {w}x{h}")
     cache_dir = Path(cache_dir) if cache_dir else APP_DIR / ".cache"
-    path = cache_dir / f"scene-v{SCENE_VERSION}-{w}x{h}.ppm"
+    # Key includes design-space size: same pixel size at a different
+    # aspect/panel layout is a different scene.
+    path = cache_dir / (f"scene-v{SCENE_VERSION}-{w}x{h}-"
+                        f"{round(_SCENE['w'])}x{round(_SCENE['h'])}.ppm")
     header = b"P6\n%d %d\n255\n" % (w, h)
-    try:
-        data = path.read_bytes()
-        if data.startswith(header) and \
-                len(data) == len(header) + w * h * 3:
-            return data
-    except OSError:
-        pass
+    data = _read_cache_file(path, len(header) + w * h * 3)
+    if data is not None and data.startswith(header):
+        return data
     data = scene_ppm(w, h)
     try:
         cache_dir.mkdir(parents=True, exist_ok=True)
-        tmp = path.with_suffix(".tmp")
+        tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
         tmp.write_bytes(data)
         tmp.replace(path)
+        _prune_cache(cache_dir)
     except OSError:
         pass
     return data
@@ -601,9 +712,11 @@ def cached_ppm(name: str, render, cache_dir=None) -> bytes:
     Cache failures are non-fatal."""
     cache_dir = Path(cache_dir) if cache_dir else APP_DIR / ".cache"
     safe = re.sub(r"[^A-Za-z0-9_.-]+", "_", name).strip(".") or "cache"
-    path = cache_dir / f"{safe}.ppm"
+    path = cache_dir / f"v{SCENE_VERSION}-{safe}.ppm"
     try:
-        data = path.read_bytes()
+        data = _read_cache_file(path)
+        if data is None:
+            raise OSError("cache miss")
         head, _, body = data.partition(b"255\n")
         dims = head.split()
         if len(dims) == 3 and dims[0] == b"P6":
@@ -616,9 +729,10 @@ def cached_ppm(name: str, render, cache_dir=None) -> bytes:
     data = render()
     try:
         cache_dir.mkdir(parents=True, exist_ok=True)
-        tmp = path.with_suffix(".tmp")
+        tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
         tmp.write_bytes(data)
         tmp.replace(path)
+        _prune_cache(cache_dir)
     except OSError:
         pass
     return data
@@ -810,7 +924,14 @@ def gui() -> int:
         return canvas.create_text(X(dx), Y(dy), text=s, font=font,
                                   fill=fill, anchor=anchor, tags=tag)
 
-    def clickable(tag, command, hover_fill=ACCENT_HOVER):
+    def clickable(tag, command, hover_fill=ACCENT_HOVER, enabled=True):
+        # Tk tag bindings survive canvas.delete("all"): a redrawn
+        # disabled control must explicitly unbind, or the previous
+        # layout's command still fires on click.
+        if not enabled:
+            for seq in ("<Button-1>", "<Enter>", "<Leave>", "<Motion>"):
+                canvas.tag_unbind(tag, seq)
+            return
         canvas.tag_bind(tag, "<Button-1>", lambda _e: command())
         canvas.tag_bind(tag, "<Enter>", lambda _e: (
             canvas.configure(cursor="hand2"),
@@ -828,8 +949,8 @@ def gui() -> int:
             def bg_fn(px, py):
                 return scene_colour(dx + px / s, dy + py / s)
             img = tk.PhotoImage(data=cached_ppm(
-                f"pill-{key}-{pw}x{ph}-{round(state['dw'])}-"
-                f"{round(dx)}-{round(dy)}-{sheen}",
+                f"pill-{key}-{pw}x{ph}-{round(state['dw'])}x"
+                f"{round(state['dh'])}-{round(dx)}-{round(dy)}-{sheen}",
                 lambda: pill_ppm(pw, ph, fill, edge, bg_fn, sheen)))
             images[(key, pw, ph, round(state["dw"]))] = img
         return img
@@ -892,6 +1013,10 @@ def gui() -> int:
                         if canvas.type(item) == "image":
                             canvas.itemconfigure(item, image=img)
                 canvas.tag_bind(tag, "<Motion>", sheen_motion)
+        else:
+            for seq in ("<Button-1>", "<Enter>", "<Leave>", "<Motion>"):
+                canvas.tag_unbind(tag, seq)
+            canvas.configure(cursor="")
 
     def draw_tracker():
         canvas.delete("tracker")
@@ -908,7 +1033,8 @@ def gui() -> int:
                     return scene_colour(nx + px / s, dy - 13 + py / s)
                 img = tk.PhotoImage(data=cached_ppm(
                     f"node-{st}-{i}-{pulse['on']}-{size}-"
-                    f"{round(state['dw'])}-{round(nx)}-{round(dy)}",
+                    f"{round(state['dw'])}x{round(state['dh'])}-"
+                    f"{round(nx)}-{round(dy)}",
                     lambda: node_ppm(st, i, pulse["on"], size=size,
                                      bg=bg_fn)))
                 images[key] = img
@@ -964,6 +1090,8 @@ def gui() -> int:
         state["panels"] = panels
         _SCENE.update(w=dw_d, h=dh_d, panels=panels)
         canvas.delete("all")
+        if len(images) > 256:  # bound PhotoImage cache across resizes
+            images.clear()
         # scene at half resolution, zoomed 2x: glow/gradient stay
         # smooth, render ~4x faster; disk-cached for instant relaunch
         dw, dh = w, h
@@ -1020,7 +1148,8 @@ def gui() -> int:
              anchor="w")
         text(state["dw"] - 80, 372, "Check tools", F(14, "bold"), ACCENT,
              anchor="e", tag="check")
-        clickable("check", lambda: work(do_doctor, "Checking tools…"))
+        clickable("check", lambda: work(do_doctor, "Checking tools…"),
+                  enabled=not state["busy"])
         draw_tracker()
         draw_tools()
         # log header + actions
@@ -1028,13 +1157,15 @@ def gui() -> int:
         text(150, 542, state["status"], F(13), "#a39a88")
         text(state["dw"] - 80, 542, "Export log", F(15, "bold"), ACCENT,
              anchor="e", tag="export")
-        clickable("export", export_log)
+        clickable("export", export_log, enabled=not state["busy"])
         text(state["dw"] - 265, 542, "Copy", F(13), "#b8b0a0", anchor="e",
              tag="copy")
-        clickable("copy", copy_log, hover_fill=TEXT)
+        clickable("copy", copy_log, hover_fill=TEXT,
+                  enabled=not state["busy"])
         text(state["dw"] - 210, 542, "Clear", F(13), "#b8b0a0", anchor="e",
              tag="clear")
-        clickable("clear", clear_log, hover_fill=TEXT)
+        clickable("clear", clear_log, hover_fill=TEXT,
+                  enabled=not state["busy"])
         text(42, state["dh"] - 58, "Unsigned guest + data folder out — signing "
                       "stays in your external app.", F(13), "#8d8574")
         # log widget over panel
@@ -1082,15 +1213,32 @@ def gui() -> int:
 
     # Worker threads never touch Tk: say()/post_ui() only enqueue;
     # poll_queues() on the main thread drains both every 50 ms.
-    log_queue: queue.Queue = queue.Queue()
-    ui_queue: queue.Queue = queue.Queue()
+    # Bounded: a chatty compile must not grow memory without limit
+    # if the UI thread stalls; oldest log lines drop first.
+    log_queue: queue.Queue = queue.Queue(maxsize=4000)
+    ui_queue: queue.Queue = queue.Queue(maxsize=256)
     LOG_CAP = 2000  # lines kept; oldest dropped (export before cap)
+    dropped = {"n": 0}
 
     def post_ui(fn) -> None:
-        ui_queue.put(fn)
+        try:
+            ui_queue.put_nowait(fn)
+        except queue.Full:
+            pass  # stale UI refresh; next layout supersedes it
 
     def say(msg: str) -> None:
-        log_queue.put(msg)
+        try:
+            log_queue.put_nowait(str(msg))
+        except queue.Full:
+            try:
+                log_queue.get_nowait()
+                dropped["n"] += 1
+            except queue.Empty:
+                pass
+            try:
+                log_queue.put_nowait(str(msg))
+            except queue.Full:
+                dropped["n"] += 1
 
     def flush_log() -> None:
         lines = []
@@ -1099,6 +1247,10 @@ def gui() -> int:
                 lines.append(log_queue.get_nowait())
             except queue.Empty:
                 break
+        if dropped["n"]:
+            lines.insert(0, f"[log] {dropped['n']} line(s) dropped "
+                            "(UI busy)")
+            dropped["n"] = 0
         if not lines:
             return
         for msg in lines:
@@ -1118,14 +1270,22 @@ def gui() -> int:
         log.configure(state="disabled")
 
     def poll_queues() -> None:
-        while True:
+        try:
+            while True:
+                try:
+                    fn = ui_queue.get_nowait()
+                except queue.Empty:
+                    break
+                try:
+                    fn()
+                except Exception:
+                    pass  # one bad UI callback must not kill polling
             try:
-                fn = ui_queue.get_nowait()
-            except queue.Empty:
-                break
-            fn()
-        flush_log()
-        root.after(50, poll_queues)
+                flush_log()
+            except Exception:
+                pass
+        finally:
+            root.after(50, poll_queues)
 
     def copy_log():
         flush_log()
@@ -1204,6 +1364,10 @@ def gui() -> int:
     def _guard(fn) -> None:
         try:
             fn()
+        except SystemExit as exc:
+            # Library code must not SystemExit (load_profile used to);
+            # if it does, surface it instead of dying silently.
+            say(f"ERROR: {exc.code or exc}")
         except Exception as exc:  # surface, never crash the window
             say(f"ERROR: {exc}")
 
@@ -1230,6 +1394,24 @@ def gui() -> int:
         path = pick_iso()
         if not path:
             return
+        # Profile by the ISO's title ID; picker when ambiguous/none
+        # (was: hardcoded BLES00758 for every game).
+        profile = None
+        try:
+            import ps3native_builder as _b
+            title = _b.inspect_iso(Path(path)).get("detectedTitleId")
+            profile = profile_for_title(title) if title else None
+        except Exception:
+            profile = None
+        if profile is None:
+            picked = filedialog.askopenfilename(
+                title="Choose game profile",
+                initialdir=str(ROOT / "profiles"),
+                filetypes=[("Profile JSON", "*.json"), ("All", "*.*")])
+            if not picked:
+                say("Build cancelled: no profile selected.")
+                return
+            profile = Path(picked)
         tracker.reset()
         draw_tracker()
         token = CancelToken()
@@ -1238,7 +1420,7 @@ def gui() -> int:
             import pipeline
             try:
                 manifest = pipeline.build_game(
-                    Path(path), ROOT / "profiles" / "BLES00758.json",
+                    Path(path), profile,
                     APP_DIR / "work", APP_DIR / "output", log=say,
                     cancel_token=token)
             except BuildCancelled:

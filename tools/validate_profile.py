@@ -6,11 +6,11 @@ import re
 import sys
 from pathlib import Path
 
-TITLE_ID = re.compile(r"^[A-Z]{4}[0-9]{5}$")
-SHA256 = re.compile(r"^[a-f0-9]{64}$")
+TITLE_ID = re.compile(r"[A-Z]{4}[0-9]{5}")
+SHA256 = re.compile(r"[a-f0-9]{64}")
 STATUSES = {"research", "boots", "menus", "gameplay", "playable", "complete"}
 FORMATS = {"disc", "psn"}
-COMMIT = re.compile(r"^[0-9a-f]{7,64}$")
+COMMIT = re.compile(r"[0-9a-f]{7,64}")
 WINDOWS_RESERVED = ({"CON", "PRN", "AUX", "NUL"}
                     | {f"COM{i}" for i in range(1, 10)}
                     | {f"LPT{i}" for i in range(1, 10)})
@@ -22,13 +22,20 @@ def _is_int(value) -> bool:
 
 
 def _safe_rel_path(value) -> bool:
-    if not isinstance(value, str) or not value or "\\" in value:
+    # fullmatch-style checks throughout: a "$"-anchored regex would
+    # accept a trailing newline ("BLES00758\n"), and a path component
+    # must be safe on Windows too (drive/ADS colon, wildcards, <>|"?*,
+    # trailing dot/space, reserved device names, control chars).
+    if not isinstance(value, str) or not value or len(value) > 1024 \
+            or "\\" in value or value.startswith("/") \
+            or ":" in value:
         return False
     parts = value.split("/")
-    return all(part and part not in (".", "..")
+    return all(part and part not in (".", "..") and len(part) <= 255
                and part == part.strip() and not part.endswith(".")
                and part.split(".")[0].upper() not in WINDOWS_RESERVED
-               and not any(ord(ch) < 0x20 for ch in part)
+               and not any(ord(ch) < 0x20 or ord(ch) == 0x7F
+                           or ch in '<>:"|?*' for ch in part)
                for part in parts)
 
 
@@ -53,13 +60,13 @@ def validate(path: Path) -> list[str]:
             or profile.get("schemaVersion") != 1:
         errors.append("schemaVersion must be 1")
     if not isinstance(profile.get("titleId"), str) \
-            or not TITLE_ID.match(profile["titleId"]):
+            or not TITLE_ID.fullmatch(profile["titleId"]):
         errors.append("titleId must look like BLES00758")
     for key in ("region", "appVersion"):
         value = profile.get(key)
         if not isinstance(value, str) or not value.strip() \
                 or len(value) > 64 \
-                or any(ord(ch) < 0x20 for ch in value):
+                or any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in value):
             errors.append(f"{key} must be a short non-empty string")
     if profile.get("format") not in FORMATS:
         errors.append(f"format must be one of {sorted(FORMATS)}")
@@ -84,7 +91,7 @@ def validate(path: Path) -> list[str]:
             else:
                 seen_paths.add(executable["path"].casefold())
             if not isinstance(executable.get("sha256"), str) \
-                    or not SHA256.match(executable["sha256"]):
+                    or not SHA256.fullmatch(executable["sha256"]):
                 errors.append(f"executables[{index}].sha256 must be lowercase SHA-256")
 
     engine = profile.get("engine")
@@ -94,7 +101,7 @@ def validate(path: Path) -> list[str]:
         if not _is_int(engine.get("abi")) or engine["abi"] < 1:
             errors.append("engine.abi must be a positive integer")
         if not isinstance(engine.get("ps3recompCommit"), str) \
-                or not COMMIT.match(engine["ps3recompCommit"]):
+                or not COMMIT.fullmatch(engine["ps3recompCommit"]):
             errors.append(
                 "engine.ps3recompCommit must be a hex commit id")
 
@@ -108,8 +115,12 @@ def validate(path: Path) -> list[str]:
                                     or not 1 <= cap <= 240):
                 errors.append("settings.frameCap must be an int 1..240")
             res = settings.get("internalResolution")
-            if res is not None and not isinstance(res, str):
-                errors.append("settings.internalResolution must be a string")
+            if res is not None and res not in (
+                    "540p", "720p", "1080p", "1440p", "2160p",
+                    "0.75x", "1x", "1.5x", "2x", "3x", "4k"):
+                errors.append(
+                    "settings.internalResolution must be a known "
+                    "resolution (540p/720p/1080p/1440p/2160p)")
 
     return errors
 

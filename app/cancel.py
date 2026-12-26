@@ -100,6 +100,9 @@ class CancelToken:
         self.check()
         if kwargs.get("shell"):
             raise ValueError("CancelToken.popen: shell=True unsupported")
+        if kwargs.get("text") or kwargs.get("universal_newlines"):
+            kwargs.setdefault("encoding", "utf-8")
+            kwargs.setdefault("errors", "replace")
         if os.name == "nt":
             # Merge, never let a caller drop the new-group flag the
             # tree kill relies on.
@@ -110,7 +113,8 @@ class CancelToken:
         return self.register(subprocess.Popen(argv, **kwargs))
 
     def run(self, argv, capture_output: bool = True,
-            text: bool = True) -> subprocess.CompletedProcess:
+            text: bool = True, encoding: str = "utf-8",
+            errors: str = "replace") -> subprocess.CompletedProcess:
         """subprocess.run equivalent that dies promptly on cancel.
 
         Raises BuildCancelled instead of returning when cancelled.
@@ -119,7 +123,8 @@ class CancelToken:
             argv,
             stdout=subprocess.PIPE if capture_output else None,
             stderr=subprocess.PIPE if capture_output else None,
-            text=text)
+            text=text, encoding=encoding if text else None,
+            errors=errors if text else None)
         cancelled_at = None
         try:
             while True:

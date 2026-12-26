@@ -27,6 +27,7 @@
  * fabricates input or claims samples were played: ring-full drops
  * are counted in the bridge and reported as an error return.
  */
+#include <stdint.h>
 #include <SDL2/SDL.h>
 #include <ps3native_host_bridge.h>
 
@@ -51,10 +52,11 @@ Ps3NativeHostBridge ps3native_host_bridge = {
     .ring_offset = (unsigned int)offsetof(Ps3NativeHostBridge, ring),
 };
 
-/* Last-error string for SDL_GetError().  Written from whichever
- * guest thread hit the failure; a torn/overwritten message under a
- * race is acceptable for a diagnostic string. */
-static char s_error[128] =
+/* Last-error string for SDL_GetError(), per guest thread: a shared
+ * buffer tore under concurrent failures (and SDL semantics are
+ * thread-local).  The returned pointer is valid until the next
+ * SDL call on the same thread. */
+static _Thread_local char s_error[128] =
     "PS3Native SDL shim: no error recorded";
 
 static void set_error(const char *message)
@@ -89,23 +91,32 @@ static int pad_connected(int slot)
 
 /* --- subsystem init ------------------------------------------------ */
 
-static Uint32 s_initialized = 0;
+static Uint32 s_initialized = 0; /* atomic access only */
+#define SDL_INIT_SUPPORTED (SDL_INIT_AUDIO | SDL_INIT_JOYSTICK | \
+                            SDL_INIT_GAMECONTROLLER | SDL_INIT_EVENTS)
 
 int SDL_InitSubSystem(Uint32 flags)
 {
+    /* Refuse subsystems this shim does not provide instead of
+     * claiming e.g. video/timer initialised. */
+    if (flags & ~SDL_INIT_SUPPORTED) {
+        set_error("PS3Native SDL shim: unsupported SDL subsystem");
+        return -1;
+    }
     /* Real SDL implies the joystick subsystem when the game
      * controller subsystem is requested. */
     if (flags & SDL_INIT_GAMECONTROLLER)
         flags |= SDL_INIT_JOYSTICK;
-    s_initialized |= flags;
+    __atomic_fetch_or(&s_initialized, flags, __ATOMIC_ACQ_REL);
     return 0;
 }
 
 Uint32 SDL_WasInit(Uint32 flags)
 {
+    Uint32 init = __atomic_load_n(&s_initialized, __ATOMIC_ACQUIRE);
     if (flags == 0)
-        return s_initialized;
-    return s_initialized & flags;
+        return init;
+    return init & flags;
 }
 
 SDL_bool SDL_SetHint(const char *name, const char *value)
@@ -114,8 +125,8 @@ SDL_bool SDL_SetHint(const char *name, const char *value)
      * contract (see ps3native_host_bridge.h), which is what
      * SDL_HINT_GAMECONTROLLER_USE_BUTTON_LABELS=0 asks for, and
      * background events are moot -- the shell owns input. */
-    (void)name;
-    (void)value;
+    if (name == NULL || value == NULL)
+        return SDL_FALSE;
     return SDL_TRUE;
 }
 
@@ -127,9 +138,15 @@ void SDL_Delay(Uint32 ms)
     /* Retry with the remainder if a signal interrupts the sleep;
      * req is always a valid timespec, so nanosleep cannot fail
      * with EINVAL here. */
-    struct ps3native_timespec rem;
-    while (nanosleep(&req, &rem) != 0)
+    struct ps3native_timespec rem = {0, 0};
+    /* Only EINTR (4 on Darwin) leaves a valid remainder; any other
+     * failure must not loop on an uninitialised rem. */
+    while (nanosleep(&req, &rem) != 0) {
+        extern int *__error(void);
+        if (*__error() != 4)
+            break;
         req = rem;
+    }
 }
 
 /* --- events / keyboard --------------------------------------------- */
@@ -137,37 +154,67 @@ void SDL_Delay(Uint32 ms)
 /* Synthesised device add/remove: cellPad drains these to trigger a
  * hot-plug scan immediately instead of waiting for its 1 s rescan.
  * Only slot 0 is ever filled by the shell today, but track all. */
-static Uint32 s_event_reported_connected = 0; /* bitmask by slot */
+static Uint32 s_event_reported_connected = 0; /* bitmask, atomic */
+static volatile int s_event_lock = 0;
+static void event_lock(void)
+{
+    while (__atomic_test_and_set(&s_event_lock, __ATOMIC_ACQUIRE)) {
+    }
+}
+static void event_unlock(void)
+{
+    __atomic_clear(&s_event_lock, __ATOMIC_RELEASE);
+}
 
 int SDL_PeepEvents(SDL_Event *events, int numevents,
                    SDL_eventaction action, Uint32 minType, Uint32 maxType)
 {
-    if (numevents < 0) {
-        set_error("PS3Native SDL shim: SDL_PeepEvents numevents < 0");
+    if (numevents < 0 || minType > maxType) {
+        set_error("PS3Native SDL shim: SDL_PeepEvents bad range");
         return -1;
     }
-    if (action == SDL_ADDEVENT || events == NULL || numevents == 0)
+    if (action == SDL_ADDEVENT) {
+        /* Silently dropping posted events hid caller bugs; this
+         * shim has no event queue to add to. */
+        set_error("PS3Native SDL shim: SDL_ADDEVENT unsupported");
+        return -1;
+    }
+    if (events == NULL || numevents == 0)
         return 0;
+    event_lock();
+    Uint32 reported = __atomic_load_n(&s_event_reported_connected,
+                                      __ATOMIC_RELAXED);
     int written = 0;
     for (int slot = 0; slot < (int)PS3NATIVE_BRIDGE_PADS &&
                         written < numevents; slot++) {
         int now = pad_connected(slot);
-        int was = (s_event_reported_connected >> slot) & 1u;
+        int was = (reported >> slot) & 1u;
         if (now == was)
             continue;
         Uint32 type = now ? SDL_CONTROLLERDEVICEADDED
                           : SDL_CONTROLLERDEVICEREMOVED;
         if (type < minType || type > maxType)
             continue; /* leave pending for a matching drain */
+        /* Zero the whole 56-byte event, then set type + the
+         * controller-device `which` (instance id at +8 in real
+         * SDL_ControllerDeviceEvent) so readers never see stack
+         * garbage in the union tail. */
+        for (size_t i = 0; i < sizeof(events[written]); i++)
+            ((unsigned char *)&events[written])[i] = 0;
         events[written].type = type;
+        ((Sint32 *)&events[written])[2] = slot + 1;
         written++;
         if (action == SDL_GETEVENT) {
             if (now)
-                s_event_reported_connected |= (1u << slot);
+                reported |= (1u << slot);
             else
-                s_event_reported_connected &= ~(1u << slot);
+                reported &= ~(1u << slot);
         }
     }
+    if (action == SDL_GETEVENT)
+        __atomic_store_n(&s_event_reported_connected, reported,
+                         __ATOMIC_RELEASE);
+    event_unlock();
     return written;
 }
 
@@ -199,16 +246,27 @@ struct SDL_GameController {
 static struct SDL_GameController s_controllers[PS3NATIVE_BRIDGE_PADS] = {
     {0}, {1}, {2}, {3}
 };
-static int s_open[PS3NATIVE_BRIDGE_PADS];
+static int s_open[PS3NATIVE_BRIDGE_PADS]; /* refcount, atomic access */
 
 /* A handle is only ever one of our static slots; anything else
  * (stale/foreign pointer) must not index s_open/pads. */
 static int valid_controller(SDL_GameController *gamecontroller)
 {
-    return gamecontroller >= &s_controllers[0] &&
-           gamecontroller < &s_controllers[PS3NATIVE_BRIDGE_PADS] &&
-           gamecontroller->slot >= 0 &&
-           gamecontroller->slot < (int)PS3NATIVE_BRIDGE_PADS;
+    /* Compare as integers: relational comparison of a foreign
+     * pointer against our array is UB, and the slot field of a
+     * foreign pointer must never be dereferenced. */
+    uintptr_t p = (uintptr_t)gamecontroller;
+    uintptr_t base = (uintptr_t)&s_controllers[0];
+    if (p < base ||
+        p >= base + sizeof(s_controllers) ||
+        (p - base) % sizeof(s_controllers[0]) != 0)
+        return 0;
+    int slot = (int)((p - base) / sizeof(s_controllers[0]));
+    return gamecontroller->slot == slot;
+}
+static int controller_open(int slot)
+{
+    return __atomic_load_n(&s_open[slot], __ATOMIC_ACQUIRE) > 0;
 }
 
 int SDL_NumJoysticks(void)
@@ -242,10 +300,12 @@ SDL_JoystickGUID SDL_JoystickGetDeviceGUID(int device_index)
 {
     /* Stable per slot so a reconnecting pad regains its PS3 port
      * (cellPad matches GUIDs).  "PS3Native" + slot in the last byte. */
-    SDL_JoystickGUID guid = {{'P','S','3','N','a','t','i','v',
-                              'e','B','r','i','d','g','e',0}};
-    if (device_index >= 0 && device_index < (int)PS3NATIVE_BRIDGE_PADS)
-        guid.data[15] = (Uint8)device_index;
+    SDL_JoystickGUID guid = {{0}};
+    if (!pad_connected(device_index))
+        return guid; /* zero GUID: no device, not a fake slot 0 */
+    guid = (SDL_JoystickGUID){{'P','S','3','N','a','t','i','v',
+                               'e','B','r','i','d','g','e',0}};
+    guid.data[15] = (Uint8)device_index;
     return guid;
 }
 
@@ -255,19 +315,25 @@ SDL_GameController *SDL_GameControllerOpen(int joystick_index)
         set_error("PS3Native SDL shim: no game controller at that index");
         return NULL;
     }
-    s_open[joystick_index] = 1;
+    __atomic_add_fetch(&s_open[joystick_index], 1, __ATOMIC_ACQ_REL);
     return &s_controllers[joystick_index];
 }
 
 void SDL_GameControllerClose(SDL_GameController *gamecontroller)
 {
-    if (valid_controller(gamecontroller))
-        s_open[gamecontroller->slot] = 0;
+    if (valid_controller(gamecontroller)) {
+        int prev = __atomic_sub_fetch(&s_open[gamecontroller->slot], 1,
+                                      __ATOMIC_ACQ_REL);
+        if (prev < 0) /* unmatched close: keep the count sane */
+            __atomic_store_n(&s_open[gamecontroller->slot], 0,
+                             __ATOMIC_RELEASE);
+    }
 }
 
 const char *SDL_GameControllerName(SDL_GameController *gamecontroller)
 {
     if (!valid_controller(gamecontroller) ||
+        !controller_open(gamecontroller->slot) ||
         !pad_connected(gamecontroller->slot))
         return NULL;
     const char *name = ps3native_host_bridge.pads[gamecontroller->slot].name;
@@ -289,6 +355,7 @@ SDL_bool SDL_GameControllerGetAttached(SDL_GameController *gamecontroller)
 SDL_bool SDL_GameControllerHasRumble(SDL_GameController *gamecontroller)
 {
     if (!valid_controller(gamecontroller) ||
+        !controller_open(gamecontroller->slot) ||
         !pad_connected(gamecontroller->slot))
         return SDL_FALSE;
     return __atomic_load_n(&ps3native_host_bridge.rumble_supported,
@@ -301,6 +368,7 @@ int SDL_GameControllerRumble(SDL_GameController *gamecontroller,
                              Uint32 duration_ms)
 {
     if (!valid_controller(gamecontroller) ||
+        !controller_open(gamecontroller->slot) ||
         !pad_connected(gamecontroller->slot)) {
         set_error("PS3Native SDL shim: no game controller to rumble");
         return -1;
@@ -309,9 +377,13 @@ int SDL_GameControllerRumble(SDL_GameController *gamecontroller,
      * shell never reads a half-written command.  If the shell has
      * no haptics it simply never acts on seq; cellPad renews the
      * command while the title holds rumble on. */
-    ps3native_host_bridge.rumble_lo = low_frequency_rumble;
-    ps3native_host_bridge.rumble_hi = high_frequency_rumble;
-    ps3native_host_bridge.rumble_duration_ms = duration_ms;
+    if (duration_ms > 10000u) duration_ms = 10000u;
+    __atomic_store_n(&ps3native_host_bridge.rumble_lo,
+                     low_frequency_rumble, __ATOMIC_RELAXED);
+    __atomic_store_n(&ps3native_host_bridge.rumble_hi,
+                     high_frequency_rumble, __ATOMIC_RELAXED);
+    __atomic_store_n(&ps3native_host_bridge.rumble_duration_ms,
+                     duration_ms, __ATOMIC_RELAXED);
     __atomic_add_fetch(&ps3native_host_bridge.rumble_seq, 1u,
                        __ATOMIC_RELEASE);
     return 0;
@@ -327,6 +399,7 @@ Uint8 SDL_GameControllerGetButton(SDL_GameController *gamecontroller,
 {
     if (!valid_controller(gamecontroller) || button < 0 ||
         button >= SDL_CONTROLLER_BUTTON_MAX ||
+        !controller_open(gamecontroller->slot) ||
         !pad_connected(gamecontroller->slot))
         return 0;
     Uint32 buttons = __atomic_load_n(
@@ -340,9 +413,12 @@ Sint16 SDL_GameControllerGetAxis(SDL_GameController *gamecontroller,
 {
     if (!valid_controller(gamecontroller) || axis < 0 ||
         axis >= SDL_CONTROLLER_AXIS_MAX ||
+        !controller_open(gamecontroller->slot) ||
         !pad_connected(gamecontroller->slot))
         return 0; /* centred / trigger released */
-    return ps3native_host_bridge.pads[gamecontroller->slot].axes[axis];
+    return __atomic_load_n(
+        &ps3native_host_bridge.pads[gamecontroller->slot].axes[axis],
+        __ATOMIC_RELAXED);
 }
 
 /* --- audio: ring drained by the shell's AVAudioEngine -------------- */
@@ -352,19 +428,55 @@ Sint16 SDL_GameControllerGetAxis(SDL_GameController *gamecontroller,
  * queueing; anything else is refused honestly rather than
  * resampled/converted badly. */
 #define PS3NATIVE_AUDIO_DEVICE_ID 1u
-static int s_audio_open = 0;
+static int s_audio_open = 0; /* atomic access only */
+static int audio_is_open(void)
+{
+    return __atomic_load_n(&s_audio_open, __ATOMIC_ACQUIRE) != 0;
+}
 /* SDL_QueueAudio may be called from more than one guest thread;
  * the write counter is single-producer by bridge contract, so
- * serialise queue/open/close with a spinlock. */
+ * serialise queue/open/close/pause/clear with a spinlock.  The old
+ * comment claimed open/close were serialised; they were not, so an
+ * open could flip s_audio_open/audio_paused mid-queue. */
 static volatile int s_audio_lock = 0;
 static void audio_lock(void)
 {
+    int spins = 0;
     while (__atomic_test_and_set(&s_audio_lock, __ATOMIC_ACQUIRE)) {
+        if (++spins > 1000) { /* yield instead of burning a core */
+            struct ps3native_timespec ts = {0, 100000};
+            nanosleep(&ts, NULL);
+            spins = 0;
+        }
     }
 }
 static void audio_unlock(void)
 {
     __atomic_clear(&s_audio_lock, __ATOMIC_RELEASE);
+}
+
+/* Bump the flush sequence and wait (bounded, audio lock held so no
+ * producer can queue into the pre-flush window) for the shell to
+ * apply it.  Without the wait, audio queued right after open was
+ * discarded when the shell's render block later applied the flush
+ * (read = write-at-that-moment).  The shell applies flushes in its
+ * render callback without taking this lock, so waiting cannot
+ * deadlock; on timeout we proceed and the residual risk is the old
+ * behaviour, logged via dropped-frame accounting if it bites. */
+static void flush_and_wait_locked(void)
+{
+    Uint32 write = __atomic_load_n(
+        &ps3native_host_bridge.audio_write_frames, __ATOMIC_RELAXED);
+    __atomic_add_fetch(&ps3native_host_bridge.audio_flush_seq, 1u,
+                       __ATOMIC_RELEASE);
+    for (int i = 0; i < 500; i++) { /* up to ~50 ms */
+        Uint32 read = __atomic_load_n(
+            &ps3native_host_bridge.audio_read_frames, __ATOMIC_ACQUIRE);
+        if ((Sint32)(read - write) >= 0)
+            return; /* shell caught up: flush applied */
+        struct ps3native_timespec ts = {0, 100000};
+        nanosleep(&ts, NULL);
+    }
 }
 
 SDL_AudioDeviceID SDL_OpenAudioDevice(const char *device, int iscapture,
@@ -387,8 +499,15 @@ SDL_AudioDeviceID SDL_OpenAudioDevice(const char *device, int iscapture,
         return 0;
     }
     if (desired->freq != 48000 || desired->format != AUDIO_F32SYS ||
-        desired->channels != 2) {
+        desired->channels != 2 || desired->samples == 0 ||
+        desired->samples > 16384) {
         set_error("PS3Native SDL shim: only 48kHz float32 stereo");
+        return 0;
+    }
+    audio_lock();
+    if (audio_is_open()) {
+        audio_unlock();
+        set_error("PS3Native SDL shim: audio device already open");
         return 0;
     }
     if (obtained != NULL) {
@@ -396,40 +515,53 @@ SDL_AudioDeviceID SDL_OpenAudioDevice(const char *device, int iscapture,
         obtained->silence = 0;
         obtained->size = (Uint32)desired->samples * 2u * 4u;
     }
-    /* Discard anything queued by a previous open; shell applies the
-     * flush (it owns the read counter).  Start paused, as SDL does:
+    /* Discard anything queued by a previous open and wait for the
+     * shell to apply it BEFORE publishing open, so the first queued
+     * block cannot be flushed away.  Start paused, as SDL does:
      * cellAudio immediately unpauses. */
-    __atomic_add_fetch(&ps3native_host_bridge.audio_flush_seq, 1u,
-                       __ATOMIC_RELEASE);
-    ps3native_host_bridge.audio_paused = 1;
-    s_audio_open = 1;
+    __atomic_store_n(&ps3native_host_bridge.audio_paused, 1u,
+                     __ATOMIC_RELEASE);
+    flush_and_wait_locked();
+    __atomic_store_n(&s_audio_open, 1, __ATOMIC_RELEASE);
     __atomic_store_n(&ps3native_host_bridge.audio_open, 1u,
                      __ATOMIC_RELEASE);
+    audio_unlock();
     return PS3NATIVE_AUDIO_DEVICE_ID;
 }
 
 void SDL_PauseAudioDevice(SDL_AudioDeviceID dev, int pause_on)
 {
-    if (dev == PS3NATIVE_AUDIO_DEVICE_ID && s_audio_open)
+    audio_lock();
+    if (dev == PS3NATIVE_AUDIO_DEVICE_ID && audio_is_open())
         __atomic_store_n(&ps3native_host_bridge.audio_paused,
                          pause_on ? 1u : 0u, __ATOMIC_RELEASE);
+    audio_unlock();
 }
 
 void SDL_CloseAudioDevice(SDL_AudioDeviceID dev)
 {
-    if (dev != PS3NATIVE_AUDIO_DEVICE_ID || !s_audio_open)
-        return;
-    s_audio_open = 0;
-    __atomic_store_n(&ps3native_host_bridge.audio_open, 0u,
-                     __ATOMIC_RELEASE);
-    __atomic_add_fetch(&ps3native_host_bridge.audio_flush_seq, 1u,
-                       __ATOMIC_RELEASE);
+    audio_lock();
+    if (dev == PS3NATIVE_AUDIO_DEVICE_ID && audio_is_open()) {
+        __atomic_store_n(&s_audio_open, 0, __ATOMIC_RELEASE);
+        __atomic_store_n(&ps3native_host_bridge.audio_open, 0u,
+                         __ATOMIC_RELEASE);
+        flush_and_wait_locked();
+    }
+    audio_unlock();
+}
+
+void SDL_ClearQueuedAudio(SDL_AudioDeviceID dev)
+{
+    audio_lock();
+    if (dev == PS3NATIVE_AUDIO_DEVICE_ID && audio_is_open())
+        flush_and_wait_locked();
+    audio_unlock();
 }
 
 static int queue_audio_locked(SDL_AudioDeviceID dev,
                               const void *data, Uint32 len)
 {
-    if (dev != PS3NATIVE_AUDIO_DEVICE_ID || !s_audio_open ||
+    if (dev != PS3NATIVE_AUDIO_DEVICE_ID || !audio_is_open() ||
         data == NULL) {
         set_error("PS3Native SDL shim: audio device not open, "
                   "samples dropped");
@@ -461,7 +593,9 @@ static int queue_audio_locked(SDL_AudioDeviceID dev,
          * check keeps <=4 blocks queued, so this means the shell
          * stalled -- count it, say so, never claim playback. */
         __atomic_add_fetch(&ps3native_host_bridge.audio_dropped_frames,
-                           frames - copy, __ATOMIC_RELAXED);
+                           (frames - copy) +
+                               ((len % (2u * 4u)) != 0 ? 1u : 0u),
+                           __ATOMIC_RELAXED);
         set_error("PS3Native SDL shim: audio ring full, samples dropped");
         return -1;
     }
@@ -478,8 +612,11 @@ int SDL_QueueAudio(SDL_AudioDeviceID dev, const void *data, Uint32 len)
 
 Uint32 SDL_GetQueuedAudioSize(SDL_AudioDeviceID dev)
 {
-    if (dev != PS3NATIVE_AUDIO_DEVICE_ID || !s_audio_open)
+    audio_lock();
+    if (dev != PS3NATIVE_AUDIO_DEVICE_ID || !audio_is_open()) {
+        audio_unlock();
         return 0;
+    }
     Uint32 write = __atomic_load_n(
         &ps3native_host_bridge.audio_write_frames, __ATOMIC_ACQUIRE);
     Uint32 read = __atomic_load_n(
@@ -487,5 +624,6 @@ Uint32 SDL_GetQueuedAudioSize(SDL_AudioDeviceID dev)
     Uint32 queued = write - read;
     if (queued > PS3NATIVE_BRIDGE_RING_FRAMES)
         queued = PS3NATIVE_BRIDGE_RING_FRAMES;
+    audio_unlock();
     return queued * 2u * 4u; /* bytes: stereo float32 */
 }

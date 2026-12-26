@@ -63,6 +63,10 @@ enum TextureConversion {
     /// Wins over RGBA8 on memory/bandwidth (4x4 ASTC = 8bpp vs
     /// 32bpp) at encode cost per unique texture.
     case astcTranscode(blockWidth: Int, blockHeight: Int)
+    /// CPU-widen guest depth (+stencil) to depth32Float[_stencil8].
+    /// Distinct from cpuDecodeToRGBA8: the output is NOT RGBA8, and
+    /// uploading RGBA8 bytes into a depth texture corrupts sizes.
+    case cpuWidenDepth
 }
 
 struct TextureFormatPlan {
@@ -132,8 +136,14 @@ enum TextureFormats {
         }
         log("[tex] \(format) -> ASTC 4x4 transcode plan "
             + "(encoder pending; CPU decode until then)")
+        guard let astc = MTLPixelFormat(rawValue: 186) else { // astc_4x4_LDR
+            // Falling back to rgba8 while claiming ASTC transcode
+            // would upload ASTC bytes as RGBA8.
+            log("[tex] ASTC pixel format unavailable in SDK; CPU decode")
+            return nil
+        }
         return TextureFormatPlan(
-            metalFormat: MTLPixelFormat(rawValue: 186) ?? .rgba8Unorm, // astc_4x4_LDR
+            metalFormat: astc,
             needsCPUConversion: true,
             conversion: .astcTranscode(blockWidth: 4, blockHeight: 4),
             note: "DXT transcoded to ASTC 4x4; BC unsupported here"
@@ -161,21 +171,20 @@ enum TextureFormats {
             // Guest bytes are A,R,G,B big-endian words; as little-endian
             // memory that is B,G,R,A, which is exactly bgra8Unorm.
             return exact(.bgra8Unorm)
-        case .b8:
-            return exact(.r8Unorm)
-        case .g8b8:
-            return exact(.rg8Unorm)
-        case .x16:
-            return exact(.r16Unorm)
-        case .y16x16:
-            return exact(.rg16Unorm)
-        case .r5g6b5:
-            // Metal's b5g6r5Unorm matches RSX R5G6B5 bit order in LE memory.
-            return exact(.b5g6r5Unorm)
-        case .a1r5g5b5, .r5g5b5a1:
-            return exact(.a1bgr5Unorm)
-        case .a4r4g4b4:
-            return exact(.abgr4Unorm)
+        case .b8, .g8b8, .x16, .y16x16, .r5g6b5, .a1r5g5b5,
+             .r5g5b5a1, .a4r4g4b4:
+            // Not exact: luminance/RG channel order, big-endian
+            // 16-bit words, and packed channel rotation (upstream
+            // texture layout unpacks these to RGBA8 on CPU for the
+            // same reason) all make direct upload sample wrong
+            // channels. A1R5G5B5 and R5G5B5A1 cannot both be the
+            // same a1bgr5Unorm. CPU-expand until a mapping is
+            // device-proven per format.
+            log("[tex] \(format) packed/endian-sensitive -> rgba8Unorm (CPU convert)")
+            return TextureFormatPlan(
+                metalFormat: fallback, needsCPUConversion: true,
+                conversion: .cpuDecodeToRGBA8,
+                note: "packed format expanded on CPU")
         case .r6g5b5:
             log("[tex] R6G5B5 has no Metal twin -> rgba8Unorm (CPU convert)")
             return TextureFormatPlan(
@@ -185,13 +194,17 @@ enum TextureFormats {
             )
         case .dxt1, .dxt3, .dxt5:
             if deviceSupportsBC(device) {
-                switch format {
-                // BC cases are macOS-availability in Swift SDK; raw values
-                // 130/132/134, only reached when GPU reports BC support.
-                case .dxt1: return exact(MTLPixelFormat(rawValue: 130) ?? fallback)
-                case .dxt3: return exact(MTLPixelFormat(rawValue: 132) ?? fallback)
-                default: return exact(MTLPixelFormat(rawValue: 134) ?? fallback)
+                // BC cases are macOS-availability in Swift SDK; raw
+                // values 130/132/134, only reached when GPU reports
+                // BC support. If the raw value is unknown to this
+                // SDK, CPU-decode -- never claim DXT bytes are
+                // uploadable as rgba8.
+                let raw: UInt = format == .dxt1 ? 130
+                    : format == .dxt3 ? 132 : 134
+                if let bc = MTLPixelFormat(rawValue: raw) {
+                    return exact(bc)
                 }
+                log("[tex] \(format) BC format missing in SDK -> CPU decode")
             }
             log("[tex] \(format) BC unsupported on this GPU -> rgba8Unorm (CPU DXT decode)")
             return TextureFormatPlan(
@@ -242,9 +255,62 @@ enum TextureFormats {
             log("[tex] descriptor size \(descriptor.width)x\(descriptor.height); refusing")
             return false
         }
-        if descriptor.textureType == .type2DMultisample,
-           !device.supportsTextureSampleCount(descriptor.sampleCount) {
-            log("[tex] sampleCount \(descriptor.sampleCount) unsupported; refusing")
+        // Device support for the format itself: a BC descriptor on
+        // A14 must be refused HERE, not abort inside Metal. Raw
+        // values: BC 130...152, ASTC 186...211.
+        let raw = Int(descriptor.pixelFormat.rawValue)
+        if (130...152).contains(raw), !deviceSupportsBC(device) {
+            log("[tex] BC format \(raw) unsupported on this GPU; refusing")
+            return false
+        }
+        if (186...211).contains(raw), !deviceSupportsASTC(device) {
+            log("[tex] ASTC format \(raw) unsupported on this GPU; refusing")
+            return false
+        }
+        // Compressed formats can never be render targets.
+        if (130...152).contains(raw) || (186...211).contains(raw),
+           descriptor.usage.contains(.renderTarget) {
+            log("[tex] compressed format with renderTarget usage; refusing")
+            return false
+        }
+        // Type consistency: cube faces square, mips fit dimensions,
+        // multisample only where supported.
+        if descriptor.textureType == .typeCube
+            || descriptor.textureType == .typeCubeArray {
+            guard descriptor.width == descriptor.height else {
+                log("[tex] cube texture not square; refusing")
+                return false
+            }
+        }
+        let maxMips = 32 - max(descriptor.width, descriptor.height)
+            .leadingZeroBitCount
+        guard descriptor.mipmapLevelCount <= max(1, maxMips) else {
+            log("[tex] mip count \(descriptor.mipmapLevelCount) exceeds size; refusing")
+            return false
+        }
+        if descriptor.textureType == .type2DMultisample
+            || descriptor.textureType == .type2DMultisampleArray {
+            guard device.supportsTextureSampleCount(
+                descriptor.sampleCount) else {
+                log("[tex] sampleCount \(descriptor.sampleCount) unsupported; refusing")
+                return false
+            }
+        } else if descriptor.sampleCount != 1 {
+            log("[tex] sampleCount on non-multisample texture; refusing")
+            return false
+        }
+        // Total size cap (overflow-checked): 16384x16384 RGBA8 alone
+        // is ~1 GiB before depth/array/mips.
+        let bytesPerPixel: UInt64 = (130...152).contains(raw)
+            || (186...211).contains(raw) ? 1 : 8
+        let (pixels, overflow) = UInt64(descriptor.width)
+            .multipliedReportingOverflow(by: UInt64(descriptor.height))
+        let total = pixels.multipliedReportingOverflow(
+            by: UInt64(descriptor.depth) * UInt64(descriptor.arrayLength)
+                * bytesPerPixel * 2) // mips headroom
+        guard !overflow, !total.overflow,
+              total.partialValue <= 512 * 1024 * 1024 else {
+            log("[tex] descriptor estimated size too large; refusing")
             return false
         }
         return true
@@ -271,8 +337,16 @@ enum TextureFormats {
             height: height,
             mipmapped: false
         )
-        descriptor.usage = [.shaderRead, .renderTarget]
-        descriptor.storageMode = .shared
+        // Compressed (BC/ASTC) and depth plans are sample-only;
+        // renderTarget on compressed formats aborts validation.
+        let raw = Int(plan.metalFormat.rawValue)
+        let compressed = (130...152).contains(raw)
+            || (186...211).contains(raw)
+        let depth = plan.metalFormat == .depth32Float
+            || plan.metalFormat == .depth32Float_stencil8
+        descriptor.usage = compressed || depth
+            ? [.shaderRead] : [.shaderRead, .renderTarget]
+        descriptor.storageMode = depth ? .private : .shared
         guard validate(descriptor, device: device, log: log),
               let texture = device.makeTexture(descriptor: descriptor) else {
             log("[tex] makeTexture failed for \(plan.metalFormat); returning nil")

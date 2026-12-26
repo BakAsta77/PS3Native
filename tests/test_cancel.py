@@ -34,6 +34,7 @@ class CancelTests(unittest.TestCase):
             clang.write_text(
                 "#!/usr/bin/env python3\n"
                 "import pathlib,sys,time\n"
+                "sys.exit(print('fake clang 1')) if '--version' in sys.argv else None\n"
                 f"pathlib.Path({str(count)!r}).open('a').write('x\\n')\n"
                 "src=sys.argv[-3] if False else ' '.join(sys.argv)\n"
                 "time.sleep(0.05 if 'chunk_0' in src else 30)\n"
@@ -43,6 +44,7 @@ class CancelTests(unittest.TestCase):
             lld.write_text(
                 "#!/usr/bin/env python3\n"
                 "import pathlib,sys\n"
+                "sys.exit(print('fake lld 1')) if '--version' in sys.argv else None\n"
                 "out=sys.argv[sys.argv.index('-o')+1]\n"
                 "pathlib.Path(out).write_bytes(b'dylib')\n")
             clang.chmod(0o755)
@@ -81,6 +83,7 @@ class CancelTests(unittest.TestCase):
                 clang.write_text(
                     "#!/usr/bin/env python3\n"
                     "import pathlib,sys\n"
+                    "sys.exit(print('fake clang 1')) if '--version' in sys.argv else None\n"
                     f"pathlib.Path({str(count)!r}).open('a')"
                     ".write('x\\n')\n"
                     "out=sys.argv[sys.argv.index('-o')+1]\n"
@@ -121,7 +124,7 @@ class PerfTests(unittest.TestCase):
             self.assertEqual(a, b)
             self.assertEqual(len(calls), 1)  # second load from disk
             # corrupt cache re-renders
-            (Path(tmp) / "pill-test.ppm").write_bytes(b"junk")
+            next(Path(tmp).glob("*.ppm")).write_bytes(b"junk")
             app.cached_ppm("pill-test", render, cache_dir=Path(tmp))
             self.assertEqual(len(calls), 2)
 

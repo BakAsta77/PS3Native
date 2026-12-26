@@ -27,9 +27,9 @@ static int path_exists(const char* p) {
 static int lookup_component(const char* dir, const char* name,
                             char* out, size_t cap) {
     char candidate[CASEFS_PATH_MAX];
-    if (snprintf(candidate, sizeof candidate, "%s/%s", dir, name)
-            < (int)sizeof candidate && path_exists(candidate)) {
-        snprintf(out, cap, "%s", name);
+    int n = snprintf(candidate, sizeof candidate, "%s/%s", dir, name);
+    if (n >= 0 && n < (int)sizeof candidate && path_exists(candidate)) {
+        if (snprintf(out, cap, "%s", name) >= (int)cap) return 0;
         return 1;
     }
     DIR* d = opendir(dir[0] ? dir : ".");
@@ -37,10 +37,13 @@ static int lookup_component(const char* dir, const char* name,
     int found = 0;
     struct dirent* e;
     while ((e = readdir(d)) != NULL) {
-        if (strcasecmp(e->d_name, name) == 0) {
-            snprintf(out, cap, "%s", e->d_name);
+        if (strcasecmp(e->d_name, name) == 0 &&
+            strlen(e->d_name) < cap) {
+            /* Deterministic when several entries differ only by
+             * case: lexicographically smallest, not readdir order. */
+            if (!found || strcmp(e->d_name, out) < 0)
+                snprintf(out, cap, "%s", e->d_name);
             found = 1;
-            break;
         }
     }
     closedir(d);
@@ -55,8 +58,11 @@ int ps3native_case_resolve(char* path, size_t cap) {
         return 0;
     if (path_exists(path)) return 0;   /* exact: nothing to do */
 
+    /* Cache only absolute paths: a relative path can resolve
+     * differently after a chdir, and the cache key would lie. */
+    int cacheable = path[0] == '/';
     pthread_mutex_lock(&g_cache_lock);
-    for (int i = 0; i < CASEFS_CACHE; i++) {
+    for (int i = 0; cacheable && i < CASEFS_CACHE; i++) {
         if (g_cache_from[i][0] && strcmp(g_cache_from[i], path) == 0) {
             if (!path_exists(g_cache_to[i])) {
                 /* Stale entry (file moved/re-cased): drop it and
@@ -124,6 +130,7 @@ int ps3native_case_resolve(char* path, size_t cap) {
         fprintf(stderr, "[casefs] '%s' -> '%s'\n", original, built);
     snprintf(path, cap, "%s", built);
 
+    if (!cacheable) return changed;
     pthread_mutex_lock(&g_cache_lock);
     int slot = g_cache_next;
     g_cache_next = (g_cache_next + 1) % CASEFS_CACHE;

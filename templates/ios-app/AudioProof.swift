@@ -6,6 +6,7 @@ final class AudioProof: ObservableObject {
     @Published private(set) var isPlaying = false
     @Published private(set) var lastError: String?
 
+    private var generation = 0
     private let engine = AVAudioEngine()
     private let player = AVAudioPlayerNode()
 
@@ -15,6 +16,11 @@ final class AudioProof: ObservableObject {
     }
 
     func playTone() {
+        // No overlapping tones; a stale completion must not clear
+        // isPlaying for a newer tone.
+        generation += 1
+        let gen = generation
+        player.stop()
         do {
             let session = AVAudioSession.sharedInstance()
             try session.setCategory(.playback, mode: .default)
@@ -44,7 +50,10 @@ final class AudioProof: ObservableObject {
             isPlaying = true
             lastError = nil
             player.scheduleBuffer(buffer, at: nil, options: []) { [weak self] in
-                DispatchQueue.main.async { self?.isPlaying = false }
+                DispatchQueue.main.async {
+                    guard let self, self.generation == gen else { return }
+                    self.isPlaying = false
+                }
             }
             player.play()
         } catch {

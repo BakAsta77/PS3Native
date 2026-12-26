@@ -43,7 +43,8 @@ extern "C" {
  * allocate the framebuffers (width/height 0 = 1280x720).  Replaces
  * any previously registered vtable backend (e.g. rsx_null_backend),
  * so call it after -- or instead of -- rsx_null_backend_init().
- * Idempotent: a second call keeps the existing buffers.  Returns 0
+ * Idempotent: a second call keeps the existing buffers (a
+ * different requested size is logged and ignored).  Returns 0
  * on success, -1 on allocation failure (no backend registered).
  *
  * On success it immediately publishes an initial dark "waiting"
@@ -54,13 +55,15 @@ extern "C" {
 int ps3native_present_init(uint32_t width, uint32_t height);
 
 /* Publish at a guest flip boundary.  When something was
- * cleared/drawn since the last publish, rotate the triple buffer;
- * even when nothing was drawn the counter still advances (the
- * front buffer is re-published unchanged), so a title flipping a
- * static/menu frame -- or a boot that flips before drawing --
- * is visible to the shell as alive instead of looking frozen.
- * Calling it both from the flip path and the host present path
- * for one flip only costs an extra counter bump / re-upload. */
+ * cleared/drawn (or a changed scanout was copied) since the last
+ * publish, rotate the triple buffer and advance the counter.  A
+ * clean flip does NOT advance it: the counter is the shell's
+ * pixels-version, and bumping it on unchanged frames made the
+ * shell re-upload the same frame every tick and inflated FPS.
+ * Liveness of a static title is visible via guest flips/state,
+ * not this counter.  Safe to call from both the flip path and the
+ * host present path for one flip (serialised internally; the
+ * second call is a clean no-op). */
 void ps3native_present_frame(void);
 
 /* --- shell frame ABI (dlsym'd by GuestLoader) ---------------------- */
@@ -76,7 +79,7 @@ uint32_t ps3native_guest_frame_width(void);
 uint32_t ps3native_guest_frame_height(void);
 /* Monotonic published-frame count; 0 = present not initialised,
  * >= 1 once ps3native_present_init() published the waiting frame,
- * then +1 per flip publish (drawn or not). */
+ * then +1 per publish with new pixels (clean flips do not count). */
 uint64_t ps3native_guest_frame_counter(void);
 /* Boot diagnostics for the shell status line / entry heartbeat:
  * frames actually published with new pixels (waiting frame

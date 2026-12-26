@@ -18,6 +18,7 @@ class BuilderTests(unittest.TestCase):
             executable = game_dir / "PS3_GAME" / "USRDIR" / "EBOOT.BIN"
             executable.parent.mkdir(parents=True)
             executable.write_bytes(b"synthetic-eboot")
+            (game_dir / "PS3_GAME" / "PARAM.SFO").write_bytes(b"TEST00000")
             digest = hashlib.sha256(b"synthetic-eboot").hexdigest()
 
             profile = {
@@ -57,10 +58,14 @@ class BuilderTests(unittest.TestCase):
             title_out = out / "TEST00000"
             self.assertTrue((title_out / "data" / "dev_hdd0").is_dir())
             self.assertTrue((title_out / "data" / "savedata").is_dir())
-            manifest = json.loads((title_out / "build-manifest.json").read_text())
+            manifest = json.loads((title_out / "plan-manifest.json").read_text())
             self.assertTrue(manifest["readyToCompile"])
-            self.assertEqual(manifest["outputs"]["ipa"], "TEST00000-PS3Native.ipa")
-            self.assertIn("data folder", (title_out / "INSTALL.txt").read_text())
+            self.assertIsNone(manifest["ipa"])  # plan builds no IPA
+            self.assertEqual(manifest["plannedOutputs"]["ipa"],
+                             "TEST00000-PS3Native.ipa")
+            self.assertFalse((title_out / "build-manifest.json").exists())
+            self.assertIn("no IPA built yet",
+                          (title_out / "PLAN.txt").read_text())
 
 
 if __name__ == "__main__":

@@ -23,10 +23,17 @@ struct MetalProofView: UIViewRepresentable {
 
     func updateUIView(_ uiView: MTKView, context: Context) {}
 
+    static func dismantleUIView(_ uiView: MTKView,
+                                coordinator: Renderer) {
+        uiView.isPaused = true
+        uiView.delegate = nil
+    }
+
     final class Renderer: NSObject, MTKViewDelegate {
         private var commandQueue: MTLCommandQueue?
         private var pipeline: MTLRenderPipelineState?
         private var frame: Float = 0
+        private var startTime: TimeInterval?
 
         func configure(device: MTLDevice?) {
             guard let device else {
@@ -71,8 +78,13 @@ struct MetalProofView: UIViewRepresentable {
             do {
                 let library = try device.makeLibrary(source: source, options: nil)
                 let descriptor = MTLRenderPipelineDescriptor()
-                descriptor.vertexFunction = library.makeFunction(name: "psnative_vertex")
-                descriptor.fragmentFunction = library.makeFunction(name: "psnative_fragment")
+                guard let vertexFn = library.makeFunction(name: "psnative_vertex"),
+                      let fragmentFn = library.makeFunction(name: "psnative_fragment") else {
+                    PersistentLog.shared.append("[metal] proof shader functions missing")
+                    return
+                }
+                descriptor.vertexFunction = vertexFn
+                descriptor.fragmentFunction = fragmentFn
                 // bgra8Unorm: universally supported drawable format (see TextureFormats)
                 descriptor.colorAttachments[0].pixelFormat = .bgra8Unorm
                 pipeline = try device.makeRenderPipelineState(descriptor: descriptor)
@@ -94,12 +106,16 @@ struct MetalProofView: UIViewRepresentable {
                 return
             }
 
-            frame += 1.0 / 60.0
+            // Real elapsed time, not an assumed 60 Hz tick.
+            let now = ProcessInfo.processInfo.systemUptime
+            if startTime == nil { startTime = now }
+            frame = Float(now - (startTime ?? now))
             descriptor.colorAttachments[0].clearColor = MTLClearColor(
                 red: 0.025, green: 0.03, blue: 0.04, alpha: 1
             )
 
             guard let encoder = commandBuffer.makeRenderCommandEncoder(descriptor: descriptor) else {
+                commandBuffer.commit()
                 return
             }
             encoder.setRenderPipelineState(pipeline)

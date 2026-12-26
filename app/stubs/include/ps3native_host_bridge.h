@@ -28,9 +28,11 @@
  *     Guest publishes samples then release-stores the write counter;
  *     shell reads the counter then the samples.
  *   - rumble_*: guest writes + bumps rumble_seq; shell polls seq.
- *   - audio_flush_seq: guest bumps on open/close; shell then sets
- *     read = write (discard queued audio) -- keeps read counter
- *     single-writer.
+ *   - audio_flush_seq: guest bumps on open/close/clear and waits
+ *     (bounded, producers locked out) for the shell to set
+ *     read = write (discard queued audio) before publishing open --
+ *     keeps read counter single-writer and stops the flush from
+ *     discarding audio queued after the open.
  *
  * The Swift side does NOT mirror this struct: it reads pad_offset /
  * ring_offset / ring_capacity_frames out of the header and accesses

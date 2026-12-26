@@ -38,7 +38,7 @@ void psnative_store_be64(uint8_t *memory, size_t offset, uint64_t value) {
 
 static uint32_t checksum_words(const uint8_t *memory, size_t bytes) {
     uint32_t checksum = 2166136261u;
-    for (size_t offset = 0; offset + 4 <= bytes; offset += 4) {
+    for (size_t offset = 0; bytes - offset >= 4; offset += 4) {
         checksum ^= psnative_load_be32(memory, offset);
         checksum *= 16777619u;
     }
@@ -52,6 +52,11 @@ int psnative_run_synthetic_proof(psnative_proof_result *result) {
     if (!guest_memory || !spu_local_store) {
         free(guest_memory);
         free(spu_local_store);
+        if (result) {
+            memset(result, 0, sizeof(*result));
+            result->abi = PSNATIVE_ENGINE_ABI;
+            result->status = 1;
+        }
         return 1;
     }
 

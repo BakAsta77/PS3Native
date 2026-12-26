@@ -49,6 +49,10 @@ def _chunks(data: bytes):
             break
     if not seen_iend:
         raise ValueError("PNG missing IEND")
+    if pos != len(data):
+        # Trailing bytes after IEND: a second image / appended payload
+        # must not ride along inside an icon we re-encode as trusted.
+        raise ValueError("trailing data after PNG IEND")
 
 
 def decode_png(data: bytes) -> tuple[int, int, bytes]:
@@ -57,23 +61,44 @@ def decode_png(data: bytes) -> tuple[int, int, bytes]:
     palette = b""
     transparency = b""
     idat = b""
-    seen_ihdr = False
+    seen = set()
+    idat_done = False
     for kind, payload in _chunks(data):
-        if kind == b"IHDR":
-            if seen_ihdr or len(payload) != 13:
-                raise ValueError("bad/duplicate PNG IHDR")
-            seen_ihdr = True
-            (width, height, bit_depth, color_type, _comp, _filt,
-             interlace) = struct.unpack(">IIBBBBB", payload[:13])
-        elif kind == b"PLTE":
-            palette = payload
-        elif kind == b"tRNS":
-            transparency = payload
-        elif kind == b"IDAT":
+        if kind == b"IDAT":
+            if idat_done:
+                raise ValueError("non-consecutive PNG IDAT chunks")
             idat += payload
             if len(idat) > MAX_PNG_BYTES:
                 raise ValueError("PNG IDAT too large")
-    if not seen_ihdr or width is None:
+            continue
+        if idat:
+            idat_done = True
+        if kind in (b"IHDR", b"PLTE", b"tRNS", b"IEND"):
+            if kind in seen:
+                raise ValueError(f"duplicate PNG {kind.decode()} chunk")
+            seen.add(kind)
+        if kind == b"IHDR":
+            if seen != {b"IHDR"} or len(payload) != 13:
+                raise ValueError("PNG IHDR must be first, 13 bytes")
+            (width, height, bit_depth, color_type, comp, filt,
+             interlace) = struct.unpack(">IIBBBBB", payload)
+            if comp != 0 or filt != 0:
+                raise ValueError("unsupported PNG compression/filter method")
+            if color_type not in (0, 2, 3, 4, 6):
+                raise ValueError(f"unsupported PNG color type {color_type}")
+        elif kind == b"PLTE":
+            if width is None or idat or len(payload) % 3 \
+                    or not 3 <= len(payload) <= 768:
+                raise ValueError("bad PNG PLTE chunk")
+            palette = payload
+        elif kind == b"tRNS":
+            if width is None or idat:
+                raise ValueError("PNG tRNS out of order")
+            transparency = payload
+        elif kind == b"IEND":
+            if payload:
+                raise ValueError("PNG IEND must be empty")
+    if width is None:
         raise ValueError("PNG missing IHDR")
     if not (1 <= width <= MAX_DIMENSION
             and 1 <= height <= MAX_DIMENSION
@@ -82,19 +107,38 @@ def decode_png(data: bytes) -> tuple[int, int, bytes]:
     if bit_depth != 8 or interlace != 0:
         raise ValueError(
             f"unsupported PNG (bit_depth={bit_depth} interlace={interlace})")
-    channels = {0: 1, 2: 3, 3: 1, 4: 2, 6: 4}.get(color_type)
-    if channels is None:
-        raise ValueError(f"unsupported PNG color type {color_type}")
-    if color_type == 3 and (not palette or len(palette) % 3):
+    channels = {0: 1, 2: 3, 3: 1, 4: 2, 6: 4}[color_type]
+    if color_type == 3 and not palette:
         raise ValueError("palette PNG without a valid PLTE chunk")
+    if color_type in (4, 6) and transparency:
+        raise ValueError("PNG tRNS forbidden with alpha color type")
+    if color_type == 3 and len(transparency) > len(palette) // 3:
+        raise ValueError("PNG tRNS longer than palette")
+    transparent = None
+    if color_type == 0 and transparency:
+        if len(transparency) != 2:
+            raise ValueError("bad gray PNG tRNS length")
+        transparent = (struct.unpack(">H", transparency)[0],)
+        if transparent[0] > 255:
+            raise ValueError("gray PNG tRNS out of range for 8-bit")
+    if color_type == 2 and transparency:
+        if len(transparency) != 6:
+            raise ValueError("bad RGB PNG tRNS length")
+        transparent = struct.unpack(">HHH", transparency)
+        if any(v > 255 for v in transparent):
+            raise ValueError("RGB PNG tRNS out of range for 8-bit")
+    if not idat:
+        raise ValueError("PNG missing IDAT")
     stride = width * channels
     expected = height * (stride + 1)
     try:
         inflater = zlib.decompressobj()
         raw = inflater.decompress(idat, expected + 1)
+        raw += inflater.flush(expected + 1 - len(raw))
     except zlib.error as exc:
         raise ValueError(f"corrupt PNG image data: {exc}") from exc
-    if len(raw) != expected or inflater.unconsumed_tail:
+    if len(raw) != expected or inflater.unconsumed_tail \
+            or inflater.unused_data or not inflater.eof:
         raise ValueError("PNG image data size mismatch")
     out = bytearray(width * height * 3)
     prev = bytearray(stride)
@@ -115,8 +159,8 @@ def decode_png(data: bytes) -> tuple[int, int, bytes]:
             elif filt == 3:
                 line[i] = (line[i] + (a + b) // 2) & 0xFF
             elif filt == 4:
-                p = a + b - c
-                pa, pb, pc = abs(p - a), abs(p - b), abs(p - c)
+                p_ = a + b - c
+                pa, pb, pc = abs(p_ - a), abs(p_ - b), abs(p_ - c)
                 pred = a if (pa <= pb and pa <= pc) else (b if pb <= pc else c)
                 line[i] = (line[i] + pred) & 0xFF
             elif filt != 0:
@@ -126,10 +170,12 @@ def decode_png(data: bytes) -> tuple[int, int, bytes]:
             src = x * channels
             dst = (y * width + x) * 3
             if color_type == 2:
+                if transparent is not None and tuple(line[src:src + 3]) == transparent:
+                    continue  # transparent colour composites to black
                 out[dst:dst + 3] = line[src:src + 3]
             elif color_type == 6:
                 alpha = line[src + 3]
-                for k in range(3):  # composite over black
+                for k in range(3):
                     out[dst + k] = line[src + k] * alpha // 255
             elif color_type == 3:
                 index = line[src]
@@ -140,10 +186,12 @@ def decode_png(data: bytes) -> tuple[int, int, bytes]:
                          if index < len(transparency) else 255)
                 for k in range(3):
                     out[dst + k] = palette[idx + k] * alpha // 255
-            elif color_type == 4:  # gray + alpha, composite over black
+            elif color_type == 4:
                 value = line[src] * line[src + 1] // 255
                 out[dst] = out[dst + 1] = out[dst + 2] = value
-            else:  # gray
+            else:
+                if transparent is not None and line[src] == transparent[0]:
+                    continue
                 out[dst] = out[dst + 1] = out[dst + 2] = line[src]
     return width, height, bytes(out)
 
@@ -166,12 +214,10 @@ def encode_png_rgb(width: int, height: int, rgb: bytes) -> bytes:
             + chunk(b"IEND", b""))
 
 
-def icon_png(source_png: bytes, size: int) -> bytes:
-    """Square opaque icon of `size` px from any source PNG."""
+def _icon_from_decoded(width, height, rgb, size: int) -> bytes:
     if not isinstance(size, int) or isinstance(size, bool) \
             or not 1 <= size <= 4096:
         raise ValueError(f"icon size out of range: {size!r}")
-    width, height, rgb = decode_png(source_png)
     side = min(width, height)
     x0 = (width - side) // 2
     y0 = (height - side) // 2
@@ -198,7 +244,16 @@ def icon_png(source_png: bytes, size: int) -> bytes:
     return encode_png_rgb(size, size, bytes(out))
 
 
+def icon_png(source_png: bytes, size: int) -> bytes:
+    """Square opaque icon of `size` px from any source PNG."""
+    return _icon_from_decoded(*decode_png(source_png), size)
+
+
 def icon_set(source_png: bytes) -> dict[str, bytes]:
-    """{entry filename: png bytes} for all required iOS sizes."""
-    return {f"AppIcon{size}.png": icon_png(source_png, size)
+    """{entry filename: png bytes} for all required iOS sizes.
+
+    Decodes the source once for all sizes (was: full decode per size).
+    """
+    decoded = decode_png(source_png)
+    return {f"AppIcon{size}.png": _icon_from_decoded(*decoded, size)
             for size in ICON_SIZES}

@@ -22,7 +22,9 @@ typedef struct psnative_proof_result {
 } psnative_proof_result;
 
 /* Big-endian guest-memory helpers. PS3 guest data is big-endian even though
- * the iPhone host is little-endian, so every guest load/store must be explicit. */
+ * the iPhone host is little-endian, so every guest load/store must be explicit.
+ * Contract: memory must be non-NULL and offset+width in bounds; these are
+ * hot-path helpers with no error channel, so violations are caller bugs. */
 uint16_t psnative_load_be16(const uint8_t *memory, size_t offset);
 uint32_t psnative_load_be32(const uint8_t *memory, size_t offset);
 uint64_t psnative_load_be64(const uint8_t *memory, size_t offset);

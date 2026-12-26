@@ -241,6 +241,7 @@ void   SDL_PauseAudioDevice(SDL_AudioDeviceID dev, int pause_on);
 void   SDL_CloseAudioDevice(SDL_AudioDeviceID dev);
 int    SDL_QueueAudio(SDL_AudioDeviceID dev, const void *data, Uint32 len);
 Uint32 SDL_GetQueuedAudioSize(SDL_AudioDeviceID dev);
+void   SDL_ClearQueuedAudio(SDL_AudioDeviceID dev);
 
 #ifdef __cplusplus
 }

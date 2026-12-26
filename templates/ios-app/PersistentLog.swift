@@ -17,8 +17,8 @@ import Foundation
 ///   or guest fd 1/2, which share the same open file description
 ///   after dup2) lands atomically at the current end of file;
 ///   shell and guest lines cannot overwrite each other.
-/// - Shell lines seek-to-end + write + synchronize() (fsync)
-///   before append() returns.
+/// - Shell lines write-loop + fsync before append() returns
+///   (O_APPEND makes a seek unnecessary).
 /// - Guest stdio is set unbuffered (_IONBF) at redirect time, so
 ///   each guest printf is a write syscall, not a buffer that a
 ///   crash would lose. (App crash does not lose page cache; only
@@ -45,6 +45,7 @@ final class PersistentLog {
     private var redirected = false
     private var sessionStarted = false
     private var lastRotateFailure: Date?
+    private var sizeWatchTimer: DispatchSourceTimer?
 
     private static let stampFormatter: DateFormatter = {
         let formatter = DateFormatter()
@@ -78,10 +79,14 @@ final class PersistentLog {
     /// Append one shell log line, timestamped, flushed to disk
     /// before returning.
     func append(_ line: String) {
+        // One unbounded shell line must not blow the cap by itself.
+        let bounded = line.count > 8192
+            ? String(line.prefix(8192)) + " [truncated]" : line
         lock.lock()
         defer { lock.unlock() }
         rotateIfNeededLocked()
-        appendLocked("[\(Self.stampFormatter.string(from: Date()))] \(line)")
+        appendLocked("[\(Self.stampFormatter.string(from: Date()))] \(bounded)")
+        rotateIfNeededLocked() // line may have crossed the cap
     }
 
     /// Point stdout+stderr at the log file (guest printf, runtime
@@ -102,6 +107,27 @@ final class PersistentLog {
         setvbuf(stdout, nil, _IONBF, 0)
         setvbuf(stderr, nil, _IONBF, 0)
         redirected = true
+        startSizeWatchLocked()
+    }
+
+    /// Guest stdout/stderr bypass append(), so a printf-spamming
+    /// guest could grow the log without bound until the next shell
+    /// line. Watch size while redirected and rotate (re-dup2 under
+    /// the same lock; writes racing rotation land in old or new
+    /// file, never lost).
+    private func startSizeWatchLocked() {
+        guard sizeWatchTimer == nil else { return }
+        let timer = DispatchSource.makeTimerSource(
+            queue: DispatchQueue.global(qos: .utility))
+        timer.schedule(deadline: .now() + 2, repeating: 2)
+        timer.setEventHandler { [weak self] in
+            guard let self else { return }
+            self.lock.lock()
+            self.rotateIfNeededLocked()
+            self.lock.unlock()
+        }
+        timer.resume()
+        sizeWatchTimer = timer
     }
 
     /// Clear Log: truncate the current log and drop the rotated
@@ -116,6 +142,7 @@ final class PersistentLog {
             fsync(fd)
         }
         try? FileManager.default.removeItem(at: oldLogURL)
+        lastRotateFailure = nil
     }
 
     // MARK: - Internals (call with lock held)
@@ -169,12 +196,21 @@ final class PersistentLog {
 
     private func appendLocked(_ line: String) {
         if fd < 0 { openLocked() }
-        guard let handle else { return }
-        let data = Data((line + "\n").utf8)
-        // O_APPEND makes the write land at EOF regardless; the seek
-        // keeps the FileHandle offset honest for any other reader.
-        try? handle.seekToEnd()
-        try? handle.write(contentsOf: data)
-        try? handle.synchronize()
+        guard fd >= 0 else { return }
+        // Direct write loop: FileHandle.write can short-write and
+        // the old try? hid it, silently losing the crash breadcrumb
+        // this file exists for. O_APPEND lands every write at EOF.
+        let bytes = Array((line + "\n").utf8)
+        bytes.withUnsafeBufferPointer { buf in
+            var offset = 0
+            while offset < buf.count {
+                let n = Darwin.write(fd, buf.baseAddress! + offset,
+                                     buf.count - offset)
+                if n < 0 && errno == EINTR { continue }
+                if n <= 0 { break }
+                offset += n
+            }
+        }
+        fsync(fd)
     }
 }

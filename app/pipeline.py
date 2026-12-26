@@ -58,17 +58,36 @@ class PipelineBlocked(RuntimeError):
     State is saved first, so re-running resumes instead of restarting."""
 
 
+def _explicit_candidate(explicit, env_name, what):
+    """Explicit/env path: honoured exactly or an error.
+
+    Silently falling back to a bundled copy when the user pointed at
+    a specific (wrong/incomplete) tree builds with a different
+    revision than they asked for.
+    """
+    if explicit:
+        return Path(explicit), f"explicit {what} path"
+    if os.environ.get(env_name):
+        return Path(os.environ[env_name]), f"${env_name}"
+    return None, None
+
+
 def find_ps3recomp(explicit: Path | None = None) -> Path | None:
     """Locate a ps3recomp checkout (bundled tools/ or env override)."""
-    candidates = []
-    if explicit:
-        candidates.append(Path(explicit))
-    if os.environ.get("PS3NATIVE_PS3RECOMP"):
-        candidates.append(Path(os.environ["PS3NATIVE_PS3RECOMP"]))
-    candidates += [APP_DIR / "tools" / "ps3recomp",
-                   ROOT / "tools" / "ps3recomp",
-                   ROOT.parent / "upstream" / "ps3recomp"]
-    for cand in candidates:
+    cand, origin = _explicit_candidate(
+        explicit, "PS3NATIVE_PS3RECOMP", "ps3recomp")
+    if cand is not None:
+        missing = [n for n in LIFT_TOOLS
+                   if not (cand / "tools" / n).is_file()]
+        if missing:
+            raise PipelineBlocked(
+                f"{origin} {cand} is not a ps3recomp checkout "
+                f"(missing tools/{', tools/'.join(missing)}); fix the "
+                "path or unset it to use the bundled checkout")
+        return cand
+    for cand in (APP_DIR / "tools" / "ps3recomp",
+                 ROOT / "tools" / "ps3recomp",
+                 ROOT.parent / "upstream" / "ps3recomp"):
         if all((cand / "tools" / name).is_file() for name in LIFT_TOOLS):
             return cand
     return None
@@ -76,15 +95,17 @@ def find_ps3recomp(explicit: Path | None = None) -> Path | None:
 
 def find_self_decryptor(explicit: Path | None = None) -> Path | None:
     """Locate a SELF decryptor script (docs/self.mjs style, run by node)."""
-    candidates = []
-    if explicit:
-        candidates.append(Path(explicit))
-    if os.environ.get("PS3NATIVE_SELF_DECRYPTOR"):
-        candidates.append(Path(os.environ["PS3NATIVE_SELF_DECRYPTOR"]))
-    candidates += [APP_DIR / "tools" / "self.mjs",
-                   ROOT / "tools" / "self.mjs",
-                   ROOT.parent / "upstream" / "bakugan-ios" / "docs" / "self.mjs"]
-    for cand in candidates:
+    cand, origin = _explicit_candidate(
+        explicit, "PS3NATIVE_SELF_DECRYPTOR", "SELF decryptor")
+    if cand is not None:
+        if not cand.is_file():
+            raise PipelineBlocked(
+                f"{origin} {cand} does not exist; fix the path or "
+                "unset it to use the bundled decryptor")
+        return cand
+    for cand in (APP_DIR / "tools" / "self.mjs",
+                 ROOT / "tools" / "self.mjs",
+                 ROOT.parent / "upstream" / "bakugan-ios" / "docs" / "self.mjs"):
         if cand.is_file():
             return cand
     return None
@@ -96,44 +117,58 @@ SHELL_IPA_NAME = "PS3Native-shell.ipa"
 def find_shell_ipa(explicit: Path | None = None) -> Path | None:
     """Locate the prebuilt unsigned shell IPA bundled with the app.
 
-    The shell is built once in macOS CI and shipped in the app zip at
-    app/shell/PS3Native-shell.ipa; the user's machine never builds it.
-    Returns None when absent (package stage then outputs guest+data
-    only, with a clear warning) instead of failing the whole build."""
-    candidates = []
-    if explicit:
-        candidates.append(Path(explicit))
-    if os.environ.get("PS3NATIVE_SHELL_IPA"):
-        candidates.append(Path(os.environ["PS3NATIVE_SHELL_IPA"]))
-    candidates.append(APP_DIR / "shell" / SHELL_IPA_NAME)
-    for cand in candidates:
-        if cand.is_file():
-            return cand
-    return None
+    Returns None only when no shell was specified and none is
+    bundled (package stage then outputs guest+data with a warning).
+    An explicit/env shell path that does not exist is an error, not
+    a silent fallback to a different shell.
+    """
+    cand, origin = _explicit_candidate(
+        explicit, "PS3NATIVE_SHELL_IPA", "shell IPA")
+    if cand is not None:
+        if not cand.is_file():
+            raise PipelineBlocked(
+                f"{origin} {cand} does not exist; fix the path or "
+                "unset it to use the bundled shell")
+        return cand
+    cand = APP_DIR / "shell" / SHELL_IPA_NAME
+    return cand if cand.is_file() else None
 
 
 def parse_param_sfo(data: bytes) -> dict:
-    """String fields from PARAM.SFO (PSF), bounds-checked."""
+    """String fields from PARAM.SFO (PSF), bounds-checked.
+
+    Key/value slices are bounded by the key/data tables (a crafted
+    SFO previously read past both), duplicate keys keep the first
+    value, and non-ASCII keys are dropped instead of mangled.
+    """
     if len(data) < 20 or data[:4] != b"\x00PSF":
         return {}
     key_table, data_table, count = struct.unpack_from("<III", data, 8)
+    if count > 512 or key_table > data_table or data_table > len(data) \
+            or 20 + count * 16 > key_table:
+        return {}
     fields = {}
-    for i in range(min(count, 512)):
+    for i in range(count):
         entry = 20 + i * 16
-        if entry + 16 > len(data):
-            break
-        key_off, fmt, length, _max, data_off = struct.unpack_from(
+        key_off, fmt, length, max_len, data_off = struct.unpack_from(
             "<HHIII", data, entry)
-        if fmt not in (0x0200, 0x0204):
+        if fmt not in (0x0200, 0x0204) or length > max_len:
             continue
         k = key_table + key_off
-        end = data.find(b"\x00", k)
-        if end < 0:
+        if k >= data_table:
             continue
-        key = data[k:end].decode("ascii", "ignore")
+        end = data.find(b"\x00", k, data_table)
+        if end < 0 or end == k or end - k > 64:
+            continue
+        try:
+            key = data[k:end].decode("ascii")
+        except UnicodeDecodeError:
+            continue
         start = data_table + data_off
+        if start > len(data) or length > len(data) - start:
+            continue
         value = data[start:start + length].split(b"\x00")[0]
-        if key and value:
+        if key and value and key not in fields:
             fields[key] = value.decode("utf-8", "ignore")
     return fields
 
@@ -169,9 +204,13 @@ def _package_ipa(shell_ipa: Path, guest: Path, output: Path,
     Written to a temp file and atomically renamed, so a cancelled or
     failed package never leaves a half-written IPA behind.
     Raises ValueError/BadZipFile/OSError on an unusable shell."""
+    if not guest.is_file() or guest.stat().st_size == 0:
+        raise ValueError(f"guest.dylib missing/empty: {guest}")
+    output.mkdir(parents=True, exist_ok=True)
     display = game_title or title_id
     final = output / ipa_filename(display, title_id)
-    tmp = output / f".{final.name}.tmp"
+    tmp = output / f".{final.name}.{os.getpid()}.tmp"
+    tmp.unlink(missing_ok=True)
     icons = {}
     if icon_png:
         try:
@@ -192,6 +231,8 @@ def _package_ipa(shell_ipa: Path, guest: Path, output: Path,
                 f"shell IPA must contain exactly one Payload/*.app, "
                 f"found {sorted(app_roots) or 'none'}")
         app = app_roots.pop()
+        if "/" in app or "\\" in app or app in (".app", "..app"):
+            raise ValueError(f"unsafe app bundle name in shell IPA: {app!r}")
         guest_entry = f"Payload/{app}/guest.dylib"
         plist_entry = f"Payload/{app}/Info.plist"
         icon_entries = {f"Payload/{app}/{name}": data
@@ -199,6 +240,9 @@ def _package_ipa(shell_ipa: Path, guest: Path, output: Path,
         written_icons = set()
         prefix = f"Payload/{app}/"
         guest_written = False
+        plist_seen = False
+        executable_name = None
+        entry_modes = {}
         seen: set[str] = set()
         try:
             with zipfile.ZipFile(tmp, "w", zipfile.ZIP_DEFLATED) as zout:
@@ -214,8 +258,20 @@ def _package_ipa(shell_ipa: Path, guest: Path, output: Path,
                     seen.add(name)
                     parts = name.split("/")
                     if name.startswith("/") or ".." in parts \
-                            or "\\" in name:
-                        raise ValueError(f"unsafe entry in shell IPA: {name!r}")
+                            or "\\" in name or ":" in parts[0] \
+                            or any(ord(ch) < 0x20 or ord(ch) == 0x7F
+                                   for ch in name) \
+                            or (info.create_system == 3
+                                and (info.external_attr >> 16) & 0o170000
+                                == 0o120000):
+                        raise ValueError(
+                            f"unsafe/symlink entry in shell IPA: {name!r}")
+                    if info.compress_type not in (
+                            zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED):
+                        raise ValueError(
+                            f"unsupported compression in shell IPA: "
+                            f"{name!r} ({info.compress_type})")
+                    entry_modes[name] = (info.external_attr >> 16) & 0o7777
                     # Preserve order/compression/permissions; drop extra
                     # fields (stale zip64 sizes) and comments.
                     entry = zipfile.ZipInfo(name, date_time=info.date_time)
@@ -227,11 +283,33 @@ def _package_ipa(shell_ipa: Path, guest: Path, output: Path,
                         entry.compress_type = zipfile.ZIP_DEFLATED
                         if info.file_size > 4 * 1024 * 1024:
                             raise ValueError("shell Info.plist too large")
-                        info_plist = plistlib.loads(zin.read(info)) or {}
+                        try:
+                            info_plist = plistlib.loads(zin.read(info))
+                        except Exception as exc:
+                            raise ValueError(
+                                f"shell Info.plist unparseable: {exc}"
+                            ) from exc
                         if not isinstance(info_plist, dict):
                             raise ValueError("shell Info.plist not a dict")
+                        plist_seen = True
+                        executable_name = info_plist.get(
+                            "CFBundleExecutable")
+                        if not isinstance(executable_name, str) \
+                                or not executable_name \
+                                or "/" in executable_name \
+                                or "\\" in executable_name \
+                                or executable_name in (".", "..",
+                                                       "guest.dylib"):
+                            raise ValueError(
+                                "shell Info.plist CFBundleExecutable "
+                                f"missing/unsafe: {executable_name!r}")
                         info_plist["CFBundleDisplayName"] = display
                         info_plist["CFBundleName"] = display
+                        # Per-title bundle ID: two ported games must
+                        # install side by side, not overwrite each
+                        # other's container/saves.
+                        info_plist["CFBundleIdentifier"] = \
+                            f"com.banana.ps3native.{title_id.lower()}"
                         if icons:
                             names = [n[:-4] for n in icons]
                             for key in ("CFBundleIcons",
@@ -275,14 +353,29 @@ def _package_ipa(shell_ipa: Path, guest: Path, output: Path,
         except BaseException:
             tmp.unlink(missing_ok=True)
             raise
-    with zipfile.ZipFile(tmp) as zcheck:
-        names = set(zcheck.namelist())
-        if guest_entry not in names or plist_entry not in names:
-            tmp.unlink(missing_ok=True)
-            raise ValueError("packaged IPA missing guest/plist entry")
-        if icons and not all(n in names for n in icon_entries):
-            tmp.unlink(missing_ok=True)
-            raise ValueError("packaged IPA missing icon entries")
+    try:
+        with zipfile.ZipFile(tmp) as zcheck:
+            names = set(zcheck.namelist())
+            if guest_entry not in names or plist_entry not in names \
+                    or not plist_seen:
+                raise ValueError("packaged IPA missing guest/plist entry")
+            exe_entry = f"Payload/{app}/{executable_name}"
+            if exe_entry not in names:
+                raise ValueError(
+                    f"shell CFBundleExecutable {executable_name!r} "
+                    "not present in IPA; app would not launch")
+            if not entry_modes.get(exe_entry, 0) & 0o111:
+                raise ValueError(
+                    f"shell executable {executable_name!r} lacks "
+                    "executable permission in IPA")
+            if icons and not all(n in names for n in icon_entries):
+                raise ValueError("packaged IPA missing icon entries")
+            bad = zcheck.testzip()
+            if bad is not None:
+                raise ValueError(f"packaged IPA corrupt entry: {bad}")
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
     tmp.replace(final)
     log(f"[package] IPA: {final} "
         f"({final.stat().st_size / 2**20:.1f} MiB, guest inside {app}, "
@@ -321,20 +414,29 @@ def _install_text(title_id: str, ipa_name: str | None) -> str:
 
 
 class _State:
-    """JSON stage markers keyed by input fingerprint, for resume."""
+    """JSON stage markers keyed by input fingerprint, for resume.
+
+    On fingerprint change the previous done-map is kept as
+    `previous` so stale-artifact checks (ELF from an older revision)
+    can still see what the last build recorded.
+    """
 
     def __init__(self, path: Path, fingerprint: str):
         self.path = path
         self.fingerprint = fingerprint
         self.done: dict[str, dict] = {}
-        if path.is_file():
+        self.previous: dict[str, dict] = {}
+        if path.is_file() and not path.is_symlink():
             try:
                 saved = json.loads(path.read_text(encoding="utf-8"))
-                if isinstance(saved, dict) and \
-                        saved.get("fingerprint") == fingerprint and \
-                        isinstance(saved.get("done"), dict):
-                    self.done = {k: v for k, v in saved["done"].items()
-                                 if isinstance(v, dict)}
+                if isinstance(saved, dict) \
+                        and isinstance(saved.get("done"), dict):
+                    done = {k: v for k, v in saved["done"].items()
+                            if isinstance(k, str) and isinstance(v, dict)}
+                    if saved.get("fingerprint") == fingerprint:
+                        self.done = done
+                    else:
+                        self.previous = done
             except (ValueError, OSError):
                 self.done = {}  # corrupt state: redo stages, never crash
 
@@ -344,7 +446,7 @@ class _State:
     def mark(self, stage: str, info: dict) -> None:
         self.done[stage] = {**info, "at": int(time.time())}
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = self.path.with_suffix(".tmp")
+        tmp = self.path.with_name(f".{self.path.name}.{os.getpid()}.tmp")
         tmp.write_text(json.dumps(
             {"fingerprint": self.fingerprint, "done": self.done}, indent=2),
             encoding="utf-8")
@@ -353,24 +455,86 @@ class _State:
 
 def _copy_tree_resumable(src: Path, dst: Path, log,
                          cancel_token=None) -> int:
-    """Copy src->dst skipping same-size files; returns files copied."""
-    copied = 0
+    """Copy src->dst, hash-verified skip, prune stale, symlink-safe.
+
+    Same-size+same-mtime skip let a stale/corrupt data file survive
+    a revision change; skip now requires SHA-256 equality.  Files in
+    dst that no longer exist in src are pruned (a removed game file
+    must not ship), empty directories are mirrored, symlinks are
+    never followed on either side (a planted link must not redirect
+    a copy outside dst, and a source link must not pull host files
+    into the data folder).  Writes are temp+rename.
+    Returns files copied.
+    """
+    src, dst = Path(src), Path(dst)
+    if src.is_symlink() or not src.is_dir():
+        raise ValueError(f"data source is not a real directory: {src}")
+    dst.mkdir(parents=True, exist_ok=True)
+    if dst.is_symlink():
+        raise ValueError(f"data destination is a symlink: {dst}")
+    copied = pruned = 0
+    wanted_files: set[Path] = set()
+    wanted_dirs: set[Path] = set()
     for path in sorted(src.rglob("*")):
         if cancel_token is not None:
             cancel_token.check()
-        if path.is_dir():
+        rel = path.relative_to(src)
+        if path.is_symlink():
+            log(f"[package] WARNING skipping symlink in data: {rel}")
             continue
-        target = dst / path.relative_to(src)
-        if target.is_file() and not target.is_symlink():
-            ts, ps = target.stat(), path.stat()
-            if ts.st_size == ps.st_size and \
-                    ts.st_mtime_ns == ps.st_mtime_ns:
-                continue
+        target = dst / rel
+        # No symlinked ancestor in dst may redirect the write.
+        cur = dst
+        for part in rel.parts[:-1]:
+            cur = cur / part
+            if cur.is_symlink():
+                cur.unlink()
+        if path.is_dir():
+            wanted_dirs.add(rel)
+            if target.is_symlink() or (target.exists()
+                                       and not target.is_dir()):
+                target.unlink()
+            target.mkdir(parents=True, exist_ok=True)
+            continue
+        if not path.is_file():
+            continue
+        wanted_files.add(rel)
         target.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(path, target)
+        if target.is_symlink():
+            target.unlink()
+        if target.is_dir():
+            shutil.rmtree(target)
+        if target.is_file() \
+                and target.stat().st_size == path.stat().st_size \
+                and builder.sha256_file(target) == builder.sha256_file(path):
+            continue
+        tmp = target.with_name(f".{target.name}.{os.getpid()}.tmp")
+        try:
+            shutil.copy2(path, tmp)
+            tmp.replace(target)
+        except BaseException:
+            tmp.unlink(missing_ok=True)
+            raise
         copied += 1
-    log(f"[package] data: {copied} file(s) copied, rest already present")
+    # Prune stale dst entries (deepest first).
+    for path in sorted(dst.rglob("*"), reverse=True):
+        if cancel_token is not None:
+            cancel_token.check()
+        rel = path.relative_to(dst)
+        if path.is_symlink() or path.is_file():
+            if rel not in wanted_files:
+                path.unlink()
+                pruned += 1
+        elif path.is_dir() and rel not in wanted_dirs:
+            try:
+                path.rmdir()  # only when empty after file pruning
+                pruned += 1
+            except OSError:
+                pass
+    log(f"[package] data: {copied} file(s) copied, "
+        f"{pruned} stale pruned, rest hash-verified present")
     return copied
+
 
 def entry_shim(title_id: str = "BLES00758") -> str:
     if not re.fullmatch(r"[A-Z]{4}[0-9]{5}", title_id or ""):
@@ -620,34 +784,32 @@ static void *ps3n_frame_clock(void *arg) {
         cellGcm_fifo_kick_wait(4);
         uint64_t now = ps3n_now_ms();
         int fired = 0;
+        /* Dedupe: three triggers (tick flip-pending, post-loop
+         * flip-pending, flip-count change) used to present up to
+         * 3x per iteration for one guest flip.  Collect triggers,
+         * present once. */
+        int want_present = 0;
         while ((int64_t)(now - next_tick) >= 0 && fired < 240) {
             cellGcmTickVBlank();
             cellGcmTickFlip();
-            if (cellGcm_take_flip_pending()) {
-                s_frames++;
-                ps3native_present_frame();
-            }
+            if (cellGcm_take_flip_pending()) want_present = 1;
             cellGcm_rsx_process_fifo();
             next_tick += 16; /* ~60Hz, boot_main cadence */
             fired++;
         }
         if (fired >= 240) next_tick = now;
-        if (cellGcm_take_flip_pending()) {
-            s_frames++;
-            ps3native_present_frame();
-        }
+        if (cellGcm_take_flip_pending()) want_present = 1;
         cellGcm_rsx_process_fifo();
         /* PrepareFlip titles never set flip_pending (upstream
-         * template fallback): present on flip-count change, and
-         * freely before first flip. Dirty gate makes extra calls
-         * cheap; empty flip still advances counter. */
+         * template fallback): present on flip-count change. */
         unsigned flip_count = cellGcm_flip_request_count();
-        if (flip_count != last_flip_count || flip_count == 0) {
-            if (flip_count) {
-                s_frames++;
-                ps3native_present_frame();
-            }
+        if (flip_count != last_flip_count) {
+            if (flip_count) want_present = 1;
             last_flip_count = flip_count;
+        }
+        if (want_present) {
+            s_frames++;
+            ps3native_present_frame();
         }
     }
     printf("[ps3native] frame clock stop: %u flips presented\n", s_frames);
@@ -835,10 +997,23 @@ int ps3native_guest_entry(void) {
         ps3n_log("init OK: vm+HLE+lv2+SPU registered");
     }
     if (!s_entry_opd) return 2;
-    if (ps3native_present_init(1280, 720) == 0)
-        ps3n_log("present backend up: 1280x720 BGRA (shell blit)");
-    else
-        ps3n_log("present backend init FAILED (headless boot)");
+    /* Present dims follow the settings resolution (RSX_W/RSX_H set
+     * by ps3n_apply_settings); hardcoding 1280x720 silently
+     * downscaled every non-720p setting.  Clamp to sane bounds. */
+    {
+        int pw = 1280, ph = 720;
+        const char *ew = getenv("RSX_W"), *eh = getenv("RSX_H");
+        if (ew && *ew) pw = atoi(ew);
+        if (eh && *eh) ph = atoi(eh);
+        if (pw < 320) pw = 320; if (pw > 3840) pw = 3840;
+        if (ph < 180) ph = 180; if (ph > 2160) ph = 2160;
+        if (ps3native_present_init((uint32_t)pw, (uint32_t)ph) == 0)
+            printf("[ps3native] present backend up: %dx%d BGRA "
+                   "(shell blit)\n", pw, ph);
+        else
+            ps3n_log("present backend init FAILED (headless boot)");
+        fflush(stdout);
+    }
     s_boot_ms = ps3n_now_ms();
     s_guest_running = 1;
     /* Guest host stack 256MB (Bakugan iOS proven), not 64MB: deep
@@ -867,36 +1042,66 @@ const char *ps3native_guest_name(void) { return "PS3Native guest"; }
 ENTRY_SHIM = entry_shim()
 
 
-_FUNC_DECL = re.compile(r"void\s+(func_[0-9A-F]{8})\s*\(")
-_FUNC_DEF = re.compile(r"^void\s+(func_[0-9A-F]{8})\s*\(", re.M)
+_FUNC_DECL = re.compile(
+    r"(?:extern\s+\"C\"\s+)?void\s+(func_[0-9A-Fa-f]{8})\s*\(")
+_FUNC_DEF = re.compile(
+    r"(?:extern\s+\"C\"\s+)?void\s+(func_[0-9A-Fa-f]{8})\s*\("
+    r"[^;{}]*\)\s*(?:const\s*)?\{")
+_COMMENT_OR_STRING = re.compile(
+    r"/\*.*?\*/|//[^\n]*|\"(?:\\.|[^\"\\])*\""
+    r"|'(?:\\.|[^'\\])*'", re.S)
+
+
+def _strip_comments_strings(text: str) -> str:
+    """Blank comments/strings (keeping newlines) so mentions inside
+    them neither declare nor define a lifted function."""
+    def blank(m):
+        return "".join("\n" if ch == "\n" else " " for ch in m.group(0))
+    return _COMMENT_OR_STRING.sub(blank, text)
+
+
+def _scan_funcs(path: Path, pattern) -> set[str]:
+    """Streamed regex scan (chunks can be tens of MB; never load a
+    whole 662 MB lift into memory).  Overlap keeps matches that
+    straddle a chunk boundary."""
+    found: set[str] = set()
+    tail = ""
+    with path.open("r", encoding="utf-8", errors="replace") as handle:
+        while True:
+            chunk = handle.read(1024 * 1024)
+            if not chunk:
+                break
+            text = tail + chunk
+            found |= set(pattern.findall(_strip_comments_strings(text)))
+            tail = text[-4096:]
+    return found
 
 
 def halt_stubs_text(recompiled: Path) -> str:
     """Trap stubs for lifted functions declared but never defined.
 
-    The lifter emits ``void func_XXXXXXXX(ppu_context*); /* external */``
-    declarations for addresses it could not lift (halt/data region;
-    Bakugan BLES00758: 43 in 0x0055xxxx-0x0056xxxx) and other chunks
-    reference them, so dyld refuses the whole guest at dlopen
-    (``symbol not found in flat namespace '__Z13func_0055F05C...'``,
-    device 2026-12-26) even though stage-1 entry never calls them.
-    A stub per missing function lets the guest load; if execution
-    ever reaches one it logs the guest address and aborts loudly
-    instead of silently pretending the function ran.
-
-    Declaration scan requires the ``void func_...`` form: a bare
-    ``func_[0-9A-F]{8}`` scan also matches comment mentions
-    (ppu_recomp.h cites inFamous's func_0041CF98) and would stub
-    functions this title never declared."""
-    header = recompiled / "ppu_recomp.h"
+    Declaration scan requires the ``void func_...`` form and strips
+    comments/strings first: a bare scan also matches comment
+    mentions (ppu_recomp.h cites another title's func) and would
+    stub functions this title never declared; a definition scan
+    that counted a *call* or comment as a definition would leave a
+    real missing symbol to kill dlopen on device.
+    """
+    recompiled = Path(recompiled)
     declared: set[str] = set()
-    if header.is_file():
-        declared = set(_FUNC_DECL.findall(
-            header.read_text(encoding="utf-8", errors="ignore")))
+    for header in sorted(recompiled.glob("ppu_recomp*.h")):
+        if header.is_file() and not header.is_symlink():
+            declared |= _scan_funcs(header, _FUNC_DECL)
     defined: set[str] = set()
-    for chunk in sorted(recompiled.glob("ppu_recomp_*.cpp")):
-        defined |= set(_FUNC_DEF.findall(
-            chunk.read_text(encoding="utf-8", errors="ignore")))
+    for pattern in ("ppu_recomp_*.cpp", "ppu_recomp_*.cc",
+                    "ppu_recomp_*.c", "ppu_hle_nids.cpp"):
+        for chunk in sorted(recompiled.glob(pattern)):
+            if chunk.is_file() and not chunk.is_symlink():
+                defined |= _scan_funcs(chunk, _FUNC_DEF)
+    # A definition in the header itself is not missing.
+    for header in sorted(recompiled.glob("ppu_recomp*.h")):
+        if header.is_file() and not header.is_symlink():
+            defined |= _scan_funcs(header, _FUNC_DEF)
     missing = sorted(declared - defined)
     lines = [
         "/* Generated by PS3Native pipeline: trap stubs for lifted",
@@ -926,10 +1131,19 @@ def halt_stubs_text(recompiled: Path) -> str:
 
 
 def _write_if_changed(path: Path, text: str) -> None:
-    """Write only on content change: mtime-stable for object cache."""
-    if not path.is_file() or path.read_text(encoding="utf-8") != text:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(text, encoding="utf-8")
+    """Write only on content change: mtime-stable for object cache.
+    Atomic temp+rename; a symlinked target is replaced, not followed."""
+    path = Path(path)
+    if path.is_file() and not path.is_symlink():
+        try:
+            if path.read_text(encoding="utf-8", errors="replace") == text:
+                return
+        except OSError:
+            pass
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    tmp.write_text(text, encoding="utf-8")
+    tmp.replace(path)
 
 
 def patched_sys_fs_text(original: str, source_dir: Path) -> str:
@@ -942,7 +1156,7 @@ def patched_sys_fs_text(original: str, source_dir: Path) -> str:
     with draws=0.  Relative quote-includes are made absolute so the
     patched copy can live in the private lift dir."""
     anchor = "void ps3_vfs_ps3game_fallback(char* path, size_t cap)\n{"
-    if anchor not in original:
+    if original.count(anchor) != 1:
         raise PipelineBlocked(
             "ps3recomp sys_fs.c changed shape (fallback anchor "
             "missing); case-insensitive path patch needs updating "
@@ -1010,33 +1224,39 @@ def patched_lv2_register_text(original: str, source_dir: Path) -> str:
     wait only when full, wake after publish."""
     start = "        if (spu_channel_has_data(&c->ch_in_mbox)) {"
     end = "        spu_channel_write(&c->ch_in_mbox, val);\n        spu_ch_wake(c);"
-    if start not in original or end not in original:
+    # Every anchor exactly once: a missing ack site silently left
+    # syscall acks queued behind PPU words, and a duplicated anchor
+    # would patch the wrong (or both) sites.
+    acks = ("if (code == 128) spu_channel_write(&spu->ch_in_mbox, result);",
+            "if (code < 64) spu_channel_write(&spu->ch_in_mbox, result);")
+    if original.count(start) != 1 or original.count(end) != 1 \
+            or original.index(start) > original.index(end) \
+            or any(original.count(a) != 1 for a in acks) \
+            or "spu_channel" not in original \
+            or "ch_in_mbox" not in original:
         raise PipelineBlocked(
-            "ps3recomp lv2_register.c changed shape (mailbox anchor "
-            "missing); FIFO mailbox patch needs updating before "
-            "building, refusing to build a guest whose MultiStream "
-            "descriptor messages get split.")
+            "ps3recomp lv2_register.c changed shape (mailbox/ack "
+            "anchor missing or duplicated); FIFO mailbox patch needs "
+            "updating before building, refusing to build a guest "
+            "whose MultiStream descriptor messages get split.")
     head, rest = original.split(start, 1)
     _old, tail = rest.split(end, 1)
-    fifo = """        /* PS3Native: 4-deep hardware FIFO (see pipeline patch). */
+    fifo = """        /* PS3Native: hardware-depth FIFO (see pipeline patch).
+         * Reserve+publish atomically via try_write so concurrent
+         * PPU writers cannot both claim the final slot; wait only
+         * when all SPU_IN_MBOX_HW_DEPTH slots are full. */
         {
             int waited = 0;
-            for (;;) {
-                int queued = 0;
-                SPU_CH_LOCK(&c->ch_in_mbox);
-                if (c->ch_in_mbox.count < 4u) {
-                    c->ch_in_mbox.q[(c->ch_in_mbox.head +
-                                     c->ch_in_mbox.count) %
-                                    SPU_CHANNEL_CAP] = val;
-                    c->ch_in_mbox.value =
-                        c->ch_in_mbox.q[c->ch_in_mbox.head];
-                    c->ch_in_mbox.count++;
-                    queued = 1;
-                }
-                SPU_CH_UNLOCK(&c->ch_in_mbox);
-                if (queued) break;
+            while (!ps3native_spu_channel_try_write(
+                       &c->ch_in_mbox, val, SPU_IN_MBOX_HW_DEPTH)) {
                 spu_ch_wake(c);
                 if (waited >= 250) {
+                    static int _n = 0;
+                    if (PS3_LOG_FIRST(_n, 8))
+                        fprintf(stderr, "[SPU] write_spu_mb tid=0x%X "
+                                "val=0x%08X -> BUSY after %d ms "
+                                "(mailbox still full)\\n",
+                                tid, val, waited);
                     ctx->gpr[3] =
                         (uint64_t)(int64_t)(int32_t)CELL_EBUSY;
                     return (int64_t)(int32_t)CELL_EBUSY;
@@ -1049,9 +1269,81 @@ def patched_lv2_register_text(original: str, source_dir: Path) -> str:
 #endif
                 waited++;
             }
+            if (waited) {
+                static int _n = 0;
+                if (PS3_LOG_FIRST(_n, 8))
+                    fprintf(stderr, "[SPU] write_spu_mb tid=0x%X: "
+                            "waited %d ms for the mailbox to drain\\n",
+                            tid, waited);
+            }
         }
+        { static int _n = 0;
+          if (PS3_LOG_FIRST(_n, 32))
+              fprintf(stderr, "[SPU] write_spu_mb tid=0x%X "
+                      "val=0x%08X -> live worker\\n", tid, val); }
         spu_ch_wake(c);"""
-    return _absolutise_includes(head + fifo + tail, source_dir)
+    text = head + fifo + tail
+    # Synchronous SPU-thread syscall acks must jump ahead of queued
+    # PPU mailbox words (upstream toolkit push_front), else a
+    # MultiStream descriptor queued in between is consumed as ack.
+    text = text.replace(
+        "if (code == 128) spu_channel_write(&spu->ch_in_mbox, result);",
+        "if (code == 128) ps3native_spu_channel_push_front("
+        "&spu->ch_in_mbox, result);")
+    text = text.replace(
+        "if (code < 64) spu_channel_write(&spu->ch_in_mbox, result);",
+        "if (code < 64) ps3native_spu_channel_push_front("
+        "&spu->ch_in_mbox, result);")
+    helpers = """
+/* PS3Native mailbox helpers (upstream Bakugan toolkit, MIT):
+ * capacity-checked publish + prepend for syscall acks.  Prefixed
+ * names: the pinned spu_context.h has neither helper yet, and a
+ * future upstream addition must not duplicate-symbol. */
+static inline int ps3native_spu_channel_try_write(
+    spu_channel* ch, uint32_t val, uint32_t capacity)
+{
+    if (capacity > SPU_CHANNEL_CAP) capacity = SPU_CHANNEL_CAP;
+    SPU_CH_LOCK(ch);
+    if (ch->count >= capacity) {
+        SPU_CH_UNLOCK(ch);
+        return 0;
+    }
+    ch->q[(ch->head + ch->count) % SPU_CHANNEL_CAP] = val;
+    ch->value = ch->q[ch->head];
+    ch->count++;
+    SPU_CH_UNLOCK(ch);
+    return 1;
+}
+static inline int ps3native_spu_channel_push_front(
+    spu_channel* ch, uint32_t val)
+{
+    SPU_CH_LOCK(ch);
+    if (ch->count >= SPU_CHANNEL_CAP) {
+        SPU_CH_UNLOCK(ch);
+        return 0;
+    }
+    ch->head = (ch->head + SPU_CHANNEL_CAP - 1u) % SPU_CHANNEL_CAP;
+    ch->q[ch->head] = val;
+    ch->value = val;
+    ch->count++;
+    SPU_CH_UNLOCK(ch);
+    return 1;
+}
+"""
+    anchor = '#include "ps3emu/log_first.h"'
+    if text.count(anchor) == 1:
+        text = text.replace(anchor, anchor + "\n" + helpers, 1)
+    else:
+        # Helpers use spu_channel/SPU_CH_LOCK: they must land after
+        # the includes, never at the top of the file.
+        includes = list(re.finditer(r"^#include[^\n]*\n", text, re.M))
+        if not includes:
+            raise PipelineBlocked(
+                "ps3recomp lv2_register.c has no #include block; "
+                "mailbox helper insertion point unknown")
+        at = includes[-1].end()
+        text = text[:at] + helpers + text[at:]
+    return _absolutise_includes(text, source_dir)
 
 
 def patched_spu_channels_text(original: str, source_dir: Path) -> str:
@@ -1061,10 +1353,10 @@ def patched_spu_channels_text(original: str, source_dir: Path) -> str:
     inbox is empty at those PCs; other RCHCNT callers unchanged."""
     anchor = ("        return (uint32_t)ctx->rcv_evt_n + "
               "ctx->ch_in_mbox.count;           /* readable */")
-    if anchor not in original:
+    if original.count(anchor) != 1:
         raise PipelineBlocked(
             "ps3recomp spu_channels.c changed shape (RCHCNT anchor "
-            "missing); MultiStream park patch needs updating.")
+            "missing/duplicated); MultiStream park patch needs updating.")
     park = """        /* PS3Native: park MultiStream RCHCNT retry loops. */
         if (ctx->image_id == 1 && ctx->ch_in_mbox.count == 0 &&
             ctx->rcv_evt_n == 0 &&
@@ -1127,11 +1419,58 @@ def _guest_sources(recompiled: Path, spu_dir: Path, lift_dir: Path,
     _write_if_changed(shim, entry_shim(title_id))
     halt = lift_dir / "ps3native_halt_stubs.cpp"
     _write_if_changed(halt, halt_stubs_text(recompiled))
-    return (sorted(recompiled.glob("ppu_recomp_*.cpp"))
+    srcs = (sorted(recompiled.glob("ppu_recomp_*.cpp"))
             + sorted(recompiled.glob("ppu_hle_nids.cpp"))
             + sorted(spu_dir.glob("spu_*/spu_recomp.c"))
-            + sorted(spu_dir.glob("*.c"))
-            + [shim, halt])
+            + sorted(spu_dir.glob("*.c")))
+    linked = [str(s) for s in srcs if s.is_symlink()]
+    if linked:
+        raise PipelineBlocked(
+            f"lifted source(s) are symlinks, refusing to compile "
+            f"outside the lift dir: {linked}")
+    return srcs + [shim, halt]
+
+
+def _source_flags(sources, runtime_srcs) -> dict:
+    """Per-source defines: runtime defines for runtime TUs, SPU
+    musttail define for every lifted SPU TU incl. overlays."""
+    defines = [f"-D{d}" for d in runtime_link.RUNTIME_DEFINES]
+    spu_defines = [f"-D{d}" for d in runtime_link.SPU_RUNTIME_DEFINES]
+    flags = {src: defines for src in runtime_srcs}
+    for src in sources:
+        if "spu" in src.parts or "spu-overlays" in src.parts \
+                or src.name in ("spu_workloads.c",
+                                spu_overlays.REGISTRY_NAME):
+            flags[src] = spu_defines
+    return flags
+
+
+def _remove_stale_ipas(output: Path, log) -> None:
+    """Remove every IPA in output (any case), files/symlinks only."""
+    if not output.is_dir():
+        return
+    for stale in sorted(output.iterdir()):
+        if stale.suffix.lower() == ".ipa" \
+                and (stale.is_file() or stale.is_symlink()):
+            stale.unlink()
+            log(f"[package] removed stale IPA {stale.name}")
+
+
+
+def _tools_fingerprint(tools_root: Path | None) -> str:
+    """Content fingerprint of lift tools (revision identity when the
+    checkout carries no commit metadata)."""
+    if tools_root is None:
+        return "none"
+    h = hashlib.sha256()
+    commit = builder.ps3recomp_commit(tools_root)
+    h.update(f"commit:{commit}\0".encode())
+    for name in LIFT_TOOLS:
+        path = tools_root / "tools" / name
+        h.update(name.encode() + b"\0")
+        h.update((builder.sha256_file(path) if path.is_file()
+                  else "missing").encode() + b"\0")
+    return h.hexdigest()
 
 
 def build_game(iso: Path, profile_path: Path, work_dir: Path,
@@ -1142,7 +1481,9 @@ def build_game(iso: Path, profile_path: Path, work_dir: Path,
                cancel_token=None) -> dict:
     """Run the full pipeline. Returns manifest dict. Raises
     PipelineBlocked with a user-actionable message when a tool/input
-    is missing; completed stages are skipped on the next run."""
+    is missing; completed stages are skipped on the next run only
+    when their recorded inputs (ELF/tools/source contents) still
+    match -- a revision change never reuses stale lift/compile."""
     def check_cancel() -> None:
         if cancel_token is not None:
             cancel_token.check()
@@ -1152,12 +1493,19 @@ def build_game(iso: Path, profile_path: Path, work_dir: Path,
     work_dir, out_root = Path(work_dir), Path(out_root)
     if not iso.is_file():
         raise PipelineBlocked(f"ISO not found: {iso}")
-    profile = builder.load_profile(profile_path)
+    try:
+        profile = builder.load_profile(profile_path)
+    except (ValueError, OSError) as exc:
+        raise PipelineBlocked(str(exc)) from exc
     title_id = profile["titleId"]
+    expected_commit = profile.get("engine", {}).get("ps3recompCommit")
 
     # --- inspect -----------------------------------------------------
     log(f"[inspect] {iso.name}")
-    info = builder.inspect_iso(iso)
+    try:
+        info = builder.inspect_iso(iso)
+    except (OSError, ValueError) as exc:
+        raise PipelineBlocked(f"ISO inspection failed: {exc}") from exc
     if not info["readyForProfileHashing"]:
         raise PipelineBlocked(
             "ISO does not look like a supported decrypted PS3 disc "
@@ -1168,9 +1516,11 @@ def build_game(iso: Path, profile_path: Path, work_dir: Path,
             f"ISO title {info['detectedTitleId']} does not match profile "
             f"{title_id}; refusing to build with the wrong profile.")
     eboot_iso = info["files"].get("PS3_GAME/USRDIR/EBOOT.BIN", {})
+    eboot_sha = eboot_iso.get("sha256")
     fingerprint = "|".join([
-        str(iso.resolve()), str(info["isoSize"]),
-        str(eboot_iso.get("sha256")), builder.sha256_file(profile_path)])
+        str(iso.resolve()), str(info["isoSize"]), str(eboot_sha),
+        str(info["files"].get("PS3_GAME/PARAM.SFO", {}).get("sha256")),
+        builder.sha256_file(profile_path)])
     state = _State(work_dir / title_id / ".ps3native-state.json", fingerprint)
     extracted = work_dir / title_id / "extracted"
     lift_dir = work_dir / title_id / "lift"
@@ -1178,27 +1528,47 @@ def build_game(iso: Path, profile_path: Path, work_dir: Path,
     log(f"[inspect] {title_id}, {info['fileCount']} files in ISO")
 
     check_cancel()
-    # --- extract -----------------------------------------------------
+    # --- extract (hash-verified; same-size stale never skips) -------
+    # extract_iso itself SHA-verifies every same-size file against
+    # the ISO entry, so always running it is the verification; the
+    # old size-only pre-check let a same-size stale file through.
+    iso_hashes = builder.iso_file_hashes(iso)
     stale = []
-    if state.has("extract") and (extracted / "PS3_GAME").is_dir():
-        # A truncated multi-extent file (old extractor kept only the
-        # last ISO9660 extent of D00.ARC) must re-extract, not skip.
-        for rel, size in builder.iso_file_sizes(iso).items():
+    if extracted.is_dir():
+        for rel, sha in iso_hashes.items():
             dest = extracted.joinpath(*Path(rel).parts)
-            if not dest.is_file() or dest.stat().st_size != size:
+            if dest.is_symlink() or not dest.is_file() \
+                    or builder.sha256_file(dest) != sha:
                 stale.append(rel)
-    if state.has("extract") and (extracted / "PS3_GAME").is_dir() \
-            and not stale:
-        log("[extract] already done, skipping")
+        # Prune extracted files the ISO no longer contains (except a
+        # generated/manually placed decrypted ELF, handled below).
+        keep = {Path(rel) for rel in iso_hashes}
+        keep_dirs = {Path(rel) for rel in builder.iso_directories(iso)}
+        keep |= {Path("PS3_GAME/USRDIR/EBOOT.elf"),
+                 Path("PS3_GAME/USRDIR/EBOOT.ELF")}
+        for path in sorted(extracted.rglob("*"), reverse=True):
+            rel = path.relative_to(extracted)
+            if path.is_symlink() or path.is_file():
+                if rel not in keep:
+                    path.unlink()
+            elif path.is_dir() and rel not in keep_dirs:
+                try:
+                    path.rmdir()
+                except OSError:
+                    pass
+    if state.has("extract") and not stale \
+            and (extracted / "PS3_GAME").is_dir():
+        log("[extract] already done (hash-verified), skipping")
     else:
         if stale:
             log(f"[extract] re-extracting, {len(stale)} file(s) "
-                f"missing/truncated (e.g. {stale[0]})")
+                f"missing/stale (e.g. {stale[0]})")
         log("[extract] extracting ISO (your ISO is not modified)…")
         report = builder.extract_iso(iso, extracted)
         log(f"[extract] {report['fileCount']} files, "
             f"{report['totalBytes'] / 2**30:.2f} GiB")
-        state.mark("extract", {"fileCount": report["fileCount"]})
+        state.mark("extract", {"fileCount": report["fileCount"],
+                               "ebootSha256": eboot_sha})
 
     check_cancel()
     # --- verify profile hash ----------------------------------------
@@ -1219,26 +1589,59 @@ def build_game(iso: Path, profile_path: Path, work_dir: Path,
     # --- decrypt SELF -> EBOOT.elf -----------------------------------
     usrdir = extracted / "PS3_GAME" / "USRDIR"
     elf = usrdir / "EBOOT.elf"
-    # ISO9660 names are uppercase; a decrypted ELF on disc extracts as
-    # EBOOT.ELF on case-sensitive filesystems.
     if not elf.is_file() and (usrdir / "EBOOT.ELF").is_file():
         elf = usrdir / "EBOOT.ELF"
+    elf_in_iso = ("PS3_GAME/USRDIR/EBOOT.elf" in iso_hashes
+                  or "PS3_GAME/USRDIR/EBOOT.ELF" in iso_hashes)
+    if elf.is_symlink():
+        elf.unlink()
+    if _is_elf(elf):
+        elf_sha = builder.sha256_file(elf)
+        recorded = state.done.get("decrypt", {})
+        previous = state.previous.get("decrypt", {})
+        stale_elf = False
+        if elf_in_iso:
+            want = iso_hashes.get("PS3_GAME/USRDIR/EBOOT.elf") \
+                or iso_hashes.get("PS3_GAME/USRDIR/EBOOT.ELF")
+            stale_elf = elf_sha != want
+        elif recorded.get("elfSha256") \
+                and recorded.get("ebootSha256") == eboot_sha:
+            stale_elf = elf_sha != recorded["elfSha256"]
+        elif previous.get("elfSha256") == elf_sha \
+                and previous.get("ebootSha256") not in (None, eboot_sha):
+            # Same ELF the last (different-revision) build recorded:
+            # it decrypts the old EBOOT.BIN, not this one.
+            stale_elf = True
+        if stale_elf:
+            log("[decrypt] EBOOT.elf is stale for this EBOOT.BIN "
+                "revision; re-decrypting from verified EBOOT.BIN")
+            elf.unlink()
     if not _is_elf(elf):
+        if elf.exists() and not elf_in_iso:
+            elf.unlink()  # partial decrypt output, never lift it
         decryptor = find_self_decryptor(self_decryptor)
         node = shutil.which("node")
         if decryptor and node:
             log(f"[decrypt] running {decryptor.name} via node…")
+            tmp_elf = usrdir / f".EBOOT.elf.{os.getpid()}.tmp"
             argv = [node, str(decryptor), str(usrdir / "EBOOT.BIN"),
-                    str(elf)]
-            if cancel_token is not None:
-                proc = cancel_token.run(argv)
-            else:
-                proc = subprocess.run(argv, capture_output=True, text=True,
-                                      creationflags=_NO_WINDOW)
-            if proc.returncode != 0 or not elf.is_file():
-                raise PipelineBlocked(
-                    "SELF decryption failed:\n"
-                    + (proc.stderr or proc.stdout)[-2000:])
+                    str(tmp_elf)]
+            try:
+                if cancel_token is not None:
+                    proc = cancel_token.run(argv)
+                else:
+                    proc = subprocess.run(
+                        argv, capture_output=True, text=True,
+                        encoding="utf-8", errors="replace",
+                        creationflags=_NO_WINDOW)
+                if proc.returncode != 0 or not _is_elf(tmp_elf):
+                    raise PipelineBlocked(
+                        "SELF decryption failed:\n"
+                        + (proc.stderr or proc.stdout or "")[-2000:])
+                tmp_elf.replace(elf)
+            except BaseException:
+                tmp_elf.unlink(missing_ok=True)
+                raise
         else:
             raise PipelineBlocked(
                 "EBOOT.BIN is an encrypted SELF and no decryptor is "
@@ -1246,119 +1649,132 @@ def build_game(iso: Path, profile_path: Path, work_dir: Path,
                 "(with Node.js installed), or place a decrypted EBOOT.elf "
                 f"next to EBOOT.BIN in {usrdir}, then run Build again — "
                 "completed stages will be skipped.")
-        if not _is_elf(elf):
-            raise PipelineBlocked(f"Decryptor output is not an ELF: {elf}")
     log("[decrypt] EBOOT.elf ready")
-    state.mark("decrypt", {"elfSha256": builder.sha256_file(elf)})
+    elf_sha = builder.sha256_file(elf)
+    state.mark("decrypt", {"elfSha256": elf_sha,
+                           "ebootSha256": eboot_sha})
 
     check_cancel()
-    # --- lift ---------------------------------------------------------
+    # --- ps3recomp revision ------------------------------------------
+    tools_root = find_ps3recomp(ps3recomp)
+    tools_fp = _tools_fingerprint(tools_root)
+    if tools_root is not None:
+        try:
+            found_commit = builder.verify_ps3recomp_commit(
+                tools_root, expected_commit)
+        except RuntimeError as exc:
+            raise PipelineBlocked(str(exc)) from exc
+        if expected_commit and not found_commit:
+            log("[lift] WARNING ps3recomp checkout carries no commit "
+                f"metadata; cannot verify pin {expected_commit} "
+                "(tool contents are fingerprinted for resume)")
+
+    # --- lift (keyed by ELF + tools revision) ------------------------
     recompiled = lift_dir / "recompiled"
     spu_dir = lift_dir / "spu"
-    sources = _guest_sources(recompiled, spu_dir, lift_dir, title_id)
-    # Generated entry/halt files always exist, so lift-done must key
-    # on real lifted chunks, not source count.
-    has_chunks = any(recompiled.glob("ppu_recomp_*.cpp"))
-    if state.has("lift") and has_chunks:
+    lift_record = state.done.get("lift", {})
+    lift_current = (
+        lift_record.get("elfSha256") == elf_sha
+        and lift_record.get("toolsFingerprint") == tools_fp
+        and lift_record.get("titleId") == title_id
+        and any(recompiled.glob("ppu_recomp_*.cpp"))
+        and (recompiled / "ppu_hle_nids.cpp").is_file()
+        and (spu_dir / "spu_workloads.c").is_file())
+    if lift_current:
+        sources = _guest_sources(recompiled, spu_dir, lift_dir, title_id)
         log(f"[lift] already done ({len(sources)} guest sources), skipping")
     else:
-        tools_root = find_ps3recomp(ps3recomp)
         if tools_root is None:
             raise PipelineBlocked(
                 "ps3recomp lift tools not found. Bundle the pinned "
-                f"ps3recomp checkout (commit "
-                f"{profile['engine'].get('ps3recompCommit', '?')}) as "
-                "app/tools/ps3recomp, or set PS3NATIVE_PS3RECOMP to its "
-                "path, then run Build again — completed stages will be "
-                "skipped. Lifted guest code stays in your private work "
-                "folder and is never uploaded.")
+                f"ps3recomp checkout (commit {expected_commit or '?'}) "
+                "as app/tools/ps3recomp, or set PS3NATIVE_PS3RECOMP "
+                "to its path, then run Build again — completed stages "
+                "will be skipped. Lifted guest code stays in your "
+                "private work folder and is never uploaded.")
         log(f"[lift] lifting PPU/SPU with {tools_root} (this takes a while)…")
-        builder.lift_game(tools_root, elf, title_id, lift_dir, log=log,
-                          cancel_token=cancel_token)
+        try:
+            builder.lift_game(
+                tools_root, elf, title_id, lift_dir, log=log,
+                cancel_token=cancel_token,
+                expected_commit=expected_commit)
+        except RuntimeError as exc:
+            raise PipelineBlocked(str(exc)) from exc
         sources = _guest_sources(recompiled, spu_dir, lift_dir, title_id)
         if not any(recompiled.glob("ppu_recomp_*.cpp")):
-            raise PipelineBlocked("Lift produced no guest sources; see lift logs.")
-        state.mark("lift", {"sources": len(sources)})
+            raise PipelineBlocked(
+                "Lift produced no guest sources; see lift logs.")
+        state.mark("lift", {"sources": len(sources),
+                            "elfSha256": elf_sha,
+                            "toolsFingerprint": tools_fp,
+                            "titleId": title_id})
+        # Overlay registry lived under spu/ (swapped by lift): force
+        # overlay stage to re-run against the fresh lift.
+        state.done.pop("spu-overlays", None)
         log(f"[lift] {len(sources)} guest source file(s)")
 
     check_cancel()
-    # --- SPU audio/job overlays (runtime-streamed SPU code) ----------
-    # Separate fingerprint: existing lifts gain overlays without a
-    # full PPU/SPU relift; only overlay TUs + registry compile.
+    # --- SPU audio/job overlays --------------------------------------
     overlay_fp = spu_overlays.overlay_fingerprint(
-        elf, usrdir, find_ps3recomp(ps3recomp))
+        elf, usrdir, tools_root, title_id=title_id)
+    overlay_srcs = spu_overlays.overlay_sources(lift_dir)
     if state.done.get("spu-overlays", {}).get("fingerprint") == overlay_fp \
-            and (spu_dir / spu_overlays.REGISTRY_NAME).is_file():
+            and (spu_dir / spu_overlays.REGISTRY_NAME).is_file() \
+            and all(s.is_file() for s in overlay_srcs):
         overlay_info = state.done["spu-overlays"]
         log("[lift:spu-overlays] already done, skipping")
     else:
         overlay_info = spu_overlays.lift_overlays(
-            find_ps3recomp(ps3recomp), elf, usrdir, lift_dir,
-            title_id, log=log, cancel_token=cancel_token)
+            tools_root, elf, usrdir, lift_dir, title_id, log=log,
+            cancel_token=cancel_token)
         state.mark("spu-overlays",
                    {**overlay_info, "fingerprint": overlay_fp})
     sources = _guest_sources(recompiled, spu_dir, lift_dir, title_id) \
         + [s for s in spu_overlays.overlay_sources(lift_dir)
            if s.name != spu_overlays.REGISTRY_NAME]
-    # --- compile guest (parallel, cached) ---------------------------
+
+    # --- compile guest (content-fingerprinted) -----------------------
     output.mkdir(parents=True, exist_ok=True)
     guest = output / "guest.dylib"
-    # Runtime linking (stage 1): ps3recomp runtime+libs+scaffold are
-    # compiled INTO guest.dylib after the lifted sources, so dlopen
-    # resolves vm_*/HLE/lv2/SPU instead of failing flat-namespace.
-    # Appended after guest sources: object indices (and Banana's
-    # cached lifted objects) stay stable.
-    tools_root = find_ps3recomp(ps3recomp)
     if tools_root is None:
         raise PipelineBlocked(
             "ps3recomp runtime not found for guest linking. Bundle "
             "app/tools/ps3recomp or set PS3NATIVE_PS3RECOMP, then run "
             "Build again — completed stages will be skipped.")
-    runtime_srcs = runtime_link.runtime_sources(tools_root)
+    try:
+        runtime_srcs = runtime_link.runtime_sources(tools_root)
+        include_dirs = [recompiled] + \
+            runtime_link.runtime_include_dirs(tools_root)
+    except FileNotFoundError as exc:
+        raise PipelineBlocked(str(exc)) from exc
     runtime_srcs = _patched_runtime_sources(
         tools_root, lift_dir, runtime_srcs)
     sdl_shim = APP_DIR / "stubs" / "sdl_shim.c"
-    all_sources = sources + runtime_srcs + ([sdl_shim] if sdl_shim.is_file() else [])
-    newest_src = max(s.stat().st_mtime for s in all_sources)
-    src_fingerprint = "|".join(
-        f"{s}:{s.stat().st_size}:{s.stat().st_mtime_ns}"
-        for s in all_sources)
-    # Generated halt stubs: same stub count = same size even if the
-    # missing set changed, so cover content, not just name:size.
-    for patched in runtime_srcs:
-        if patched.name.startswith("ps3native_"):
-            src_fingerprint += f"|{patched.name}:" + hashlib.sha256(
-                patched.read_bytes()).hexdigest()
-    halt = lift_dir / "ps3native_halt_stubs.cpp"
-    if halt.is_file():
-        src_fingerprint += "|halt:" + hashlib.sha256(
-            halt.read_bytes()).hexdigest()
-    registry = spu_dir / spu_overlays.REGISTRY_NAME
-    if registry.is_file():
-        src_fingerprint += "|overlays:" + hashlib.sha256(
-            registry.read_bytes()).hexdigest()
-    if state.has("compile") and guest.is_file() \
-            and guest.stat().st_mtime >= newest_src \
-            and state.done.get("compile", {}).get("sources") == src_fingerprint:
-        log("[compile] guest.dylib up to date, skipping")
+    all_sources = sources + runtime_srcs + \
+        ([sdl_shim] if sdl_shim.is_file() else [])
+    # Overlay TUs under spu-overlays/ get the SPU define too (the
+    # old "spu" in parts test missed them).
+    source_flags = _source_flags(sources, runtime_srcs)
+    src_fingerprint = guest_build.compile_fingerprint(
+        all_sources, include_dirs, source_flags)
+    recorded_guest_sha = state.done.get("compile", {}).get("guestSha256")
+    guest_sha_ok = (guest.is_file() and not guest.is_symlink()
+                    and recorded_guest_sha
+                    and builder.sha256_file(guest) == recorded_guest_sha)
+    if state.has("compile") and guest_sha_ok \
+            and state.done.get("compile", {}).get("sources") \
+            == src_fingerprint:
+        log("[compile] guest.dylib up to date (SHA verified), skipping")
     else:
-        include_dirs = runtime_link.runtime_include_dirs(tools_root)
-        # recompiled/ holds ppu_recomp.h the scaffold includes.
-        include_dirs = [recompiled] + include_dirs
-        defines = [f"-D{d}" for d in runtime_link.RUNTIME_DEFINES]
-        source_flags = {src: defines for src in runtime_srcs}
-        # SPU lifted TUs + dispatch: musttail indirect-branch path.
-        for src in sources:
-            if "spu" in src.parts or src.name == "spu_workloads.c":
-                source_flags[src] = ["-DSPU_USE_DISPATCH_MT"]
         log(f"[compile] {len(all_sources)} source(s) "
             f"({len(sources)} guest + {len(runtime_srcs)} runtime), "
             "parallel -O1…")
-        guest_build.compile_guest(all_sources, guest,
-                                  include_dirs=include_dirs,
-                                  source_flags=source_flags, log=log,
-                                  cancel_token=cancel_token)
+        guest_build.compile_guest(
+            all_sources, guest, include_dirs=include_dirs,
+            source_flags=source_flags, log=log,
+            cancel_token=cancel_token)
         state.mark("compile", {"guestBytes": guest.stat().st_size,
+                               "guestSha256": builder.sha256_file(guest),
                                "sources": src_fingerprint})
 
     check_cancel()
@@ -1368,19 +1784,22 @@ def build_game(iso: Path, profile_path: Path, work_dir: Path,
                          log, cancel_token=cancel_token)
     (data_dir / "dev_hdd0").mkdir(parents=True, exist_ok=True)
     (data_dir / "savedata").mkdir(parents=True, exist_ok=True)
-    # One Build = IPA + data: insert the guest into the prebuilt shell
-    # bundled with the app. Missing/broken shell must not waste the
-    # compile: warn clearly, keep guest+data, drop any stale IPA from
-    # an earlier run so an old guest is never installed by mistake.
     sfo_path = extracted / "PS3_GAME" / "PARAM.SFO"
-    sfo_fields = (parse_param_sfo(sfo_path.read_bytes())
-                  if sfo_path.is_file() else {})
+    sfo_fields = {}
+    if sfo_path.is_file() and sfo_path.stat().st_size <= 1024 * 1024:
+        sfo_fields = parse_param_sfo(sfo_path.read_bytes())
     game_title = game_display_title(sfo_fields, title_id)
     icon_path = extracted / "PS3_GAME" / "ICON0.PNG"
-    game_icon = icon_path.read_bytes() if icon_path.is_file() else None
+    game_icon = None
+    if icon_path.is_file() \
+            and icon_path.stat().st_size <= png_icon.MAX_PNG_BYTES:
+        game_icon = icon_path.read_bytes()
     ipa_final = output / ipa_filename(game_title, title_id)
     ipa_name: str | None = None
     ipa_error: str | None = None
+    # Remove every stale IPA *before* packaging: a failed/cancelled
+    # package must never leave an old guest installable by mistake.
+    _remove_stale_ipas(output, log)
     shell = find_shell_ipa(shell_ipa)
     if shell is None:
         ipa_error = "shell IPA missing"
@@ -1391,27 +1810,26 @@ def build_game(iso: Path, profile_path: Path, work_dir: Path,
     else:
         try:
             _package_ipa(shell, guest, output, title_id, log,
-                         cancel_token=cancel_token, game_title=game_title, icon_png=game_icon)
+                         cancel_token=cancel_token,
+                         game_title=game_title, icon_png=game_icon)
             ipa_name = ipa_final.name
         except BuildCancelled:
-            raise  # cancel is not a packaging failure; never swallow it
-        except (OSError, ValueError, zipfile.BadZipFile,
-                zipfile.LargeZipFile) as exc:
+            raise
+        except Exception as exc:  # zip/plist/zlib/struct/OS errors
             ipa_error = f"shell IPA unusable: {exc}"
             log(f"[package] WARNING: could not package IPA from "
                 f"{shell}: {exc} — guest.dylib + data are complete; "
                 "replace the shell and Build again (compile cached).")
-    for stale in output.glob("*.ipa"):
-        if stale.name != ipa_name:
-            stale.unlink()
-            log(f"[package] removed stale IPA {stale.name}")
     manifest = {
         "builder": "PS3Native desktop app pipeline",
         "titleId": title_id,
         "gameTitle": game_title,
+        "bundleId": f"com.banana.ps3native.{title_id.lower()}",
         "region": profile["region"],
         "appVersion": profile["appVersion"],
         "profileStatus": profile["status"],
+        "ps3recompCommit": builder.ps3recomp_commit(tools_root),
+        "ps3recompPinnedCommit": expected_commit,
         "executables": results,
         "ipa": ipa_name,
         "ipaBytes": ipa_final.stat().st_size if ipa_name else None,
@@ -1428,10 +1846,10 @@ def build_game(iso: Path, profile_path: Path, work_dir: Path,
     }
     if ipa_error:
         manifest["ipaError"] = ipa_error
-    (output / "build-manifest.json").write_text(
-        json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
-    (output / "INSTALL.txt").write_text(
-        _install_text(title_id, ipa_name), encoding="utf-8")
+    _write_if_changed(output / "build-manifest.json",
+                      json.dumps(manifest, indent=2) + "\n")
+    _write_if_changed(output / "INSTALL.txt",
+                      _install_text(title_id, ipa_name))
     state.mark("package", {"output": str(output), "ipa": ipa_name})
     log(f"[package] done: {output}"
         + (f" ({ipa_name} + data/)" if ipa_name else " (guest + data/)"))

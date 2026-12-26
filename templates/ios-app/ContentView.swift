@@ -401,7 +401,7 @@ struct ContentView: View {
                     get: { Double(settingsStore.settings.sharpnessCAS) },
                     set: {
                         settingsStore.settings.sharpnessCAS =
-                            Int($0.rounded())
+                            min(100, max(0, Int($0.rounded())))
                     }),
                 in: 0...100, step: 1)
                 .tint(.white)
@@ -485,6 +485,47 @@ struct ContentView: View {
             }
             .padding(.top, 62)
             .padding(.trailing, 18)
+
+            // Async failure/exit while fullscreen: entry return and
+            // the state poll land after PLAY already swapped to the
+            // game view, so without this the user is left on a
+            // black screen with HUD hidden and no explanation.
+            if guest.status != .running {
+                VStack(spacing: 14) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .font(.title)
+                        .foregroundStyle(.yellow)
+                    Text(guest.statusText)
+                        .font(.headline)
+                        .foregroundStyle(.white)
+                        .multilineTextAlignment(.center)
+                    if !guest.logLines.isEmpty {
+                        Text(guest.logLines.suffix(3)
+                            .joined(separator: "\n"))
+                            .font(.footnote.monospaced())
+                            .foregroundStyle(.white.opacity(0.75))
+                            .multilineTextAlignment(.center)
+                            .lineLimit(6)
+                    }
+                    Button {
+                        showingGame = false
+                    } label: {
+                        Text("Back to Launcher")
+                            .font(.headline.weight(.bold))
+                            .foregroundStyle(.black)
+                            .padding(.horizontal, 22)
+                            .frame(minHeight: 48)
+                            .background(Color.white, in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                }
+                .padding(24)
+                .frame(maxWidth: 560)
+                .background(Color.black.opacity(0.82),
+                            in: RoundedRectangle(cornerRadius: 20,
+                                                 style: .continuous))
+                .padding(20)
+            }
 
             // Small boot-status pill, bottom centre, clear of the
             // sticks. GuestLoader publishes bootStatusText while

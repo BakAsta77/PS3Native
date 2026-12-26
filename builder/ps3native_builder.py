@@ -42,18 +42,27 @@ def sha256_file(path: Path) -> str:
     return digest.hexdigest()
 
 
+class ProfileError(ValueError):
+    """Invalid profile.  ValueError (not SystemExit): library callers
+    (GUI worker thread, pipeline) catch Exception/ValueError; a
+    SystemExit there killed the worker silently with no error shown."""
+
+
 def load_profile(path: Path) -> dict:
-    errors = validate(path)
+    errors = validate(Path(path))
     if errors:
-        raise SystemExit("Invalid profile:\n" + "\n".join(f"- {e}" for e in errors))
-    return json.loads(path.read_text(encoding="utf-8"))
+        raise ProfileError(
+            "Invalid profile:\n" + "\n".join(f"- {e}" for e in errors))
+    return json.loads(Path(path).read_text(encoding="utf-8"))
 
 
 def resolve_game_path(game_dir: Path, profile_path: str) -> Path:
     """Accept either a dump root or the PS3_GAME folder itself."""
     parts = str(profile_path).split("/")
     if (not parts or any(part in ("", ".", "..") for part in parts)
-            or "\\" in str(profile_path)
+            or "\\" in str(profile_path) or ":" in str(profile_path)
+            or any(ord(ch) < 0x20 or ord(ch) == 0x7F
+                   for ch in str(profile_path))
             or Path(profile_path).is_absolute()):
         raise ValueError(f"unsafe profile path: {profile_path!r}")
     candidate = game_dir / profile_path
@@ -64,7 +73,7 @@ def resolve_game_path(game_dir: Path, profile_path: str) -> Path:
     return candidate
 
 
-TITLE_ID_RE = re.compile(r"^[A-Z]{4}[0-9]{5}$")
+TITLE_ID_RE = re.compile(r"[A-Z]{4}[0-9]{5}")  # fullmatch: "$" allows trailing \n
 _TITLE_ID_BYTES = re.compile(rb"(?<![A-Z0-9])[A-Z]{4}[0-9]{5}(?![0-9])")
 
 
@@ -97,7 +106,7 @@ def parse_sfo_title_id(data: bytes) -> str | None:
                 text = value.decode("ascii")
             except UnicodeDecodeError:
                 return None
-            return text if TITLE_ID_RE.match(text) else None
+            return text if TITLE_ID_RE.fullmatch(text) else None
     match = _TITLE_ID_BYTES.search(data)
     return match.group(0).decode() if match else None
 
@@ -205,7 +214,8 @@ def _iso_directory_records(handle, extent: int, size: int,
         offset += length
 
 
-def _iso_files(handle):
+def _iso_entries(handle):
+    """(files, dirs): dirs includes empty directories."""
     """{path: {extents, size}} for a decrypted ISO9660 image.
 
     Iterative walk with depth/entry caps and a visited-directory
@@ -230,6 +240,7 @@ def _iso_files(handle):
     root_size = struct.unpack_from('<I', root, 10)[0]
 
     files: dict = {}
+    dirs: list = []
     seen_paths: set = set()
     visited_dirs: set = set()
     entries = 0
@@ -239,6 +250,8 @@ def _iso_files(handle):
         extent, size, prefix, depth = stack.pop()
         if depth > _ISO_MAX_DEPTH:
             raise ValueError('ISO directory nesting too deep')
+        if size == 0:
+            continue  # empty directory: no records, extent may be 0
         if (extent, size) in visited_dirs:
             raise ValueError('cyclic ISO directory tree')
         visited_dirs.add((extent, size))
@@ -254,6 +267,7 @@ def _iso_files(handle):
                 if folded in seen_paths:
                     raise ValueError(f'duplicate ISO path: {child_path}')
                 seen_paths.add(folded)
+                dirs.append(child_path)
                 subdirs.append((child_extent, child_size,
                                 child_path + '/', depth + 1))
                 continue
@@ -274,7 +288,17 @@ def _iso_files(handle):
         stack.extend(reversed(subdirs))
     for entry in files.values():
         entry.pop('multi', None)
-    return files
+    return files, dirs
+
+
+def _iso_files(handle):
+    return _iso_entries(handle)[0]
+
+
+def iso_directories(path: Path) -> list:
+    """All ISO directory paths, empty ones included."""
+    with Path(path).open('rb') as handle:
+        return _iso_entries(handle)[1]
 
 
 def _iso_hash_entry(handle, entry) -> str:
@@ -291,12 +315,35 @@ def _iso_hash_entry(handle, entry) -> str:
     return digest.hexdigest()
 
 
+def _iso_read_entry(handle, entry, cap: int) -> bytes:
+    """First `cap` bytes across all extents (multi-extent safe)."""
+    out = bytearray()
+    for extent, extent_size in entry['extents']:
+        if len(out) >= cap:
+            break
+        handle.seek(extent * _ISO_SECTOR)
+        want = min(extent_size, cap - len(out))
+        chunk = handle.read(want)
+        if len(chunk) != want:
+            raise ValueError('truncated ISO file')
+        out += chunk
+    return bytes(out)
+
+
+def iso_file_hashes(path: Path) -> dict:
+    """{path: sha256} for every ISO file (content, not size)."""
+    with Path(path).open('rb') as handle:
+        return {rel: _iso_hash_entry(handle, e)
+                for rel, e in _iso_files(handle).items()}
+
+
 def inspect_iso(path: Path) -> dict:
     """List a decrypted ISO9660 PS3 disc and hash key files without extracting it."""
     with path.open('rb') as handle:
-        files = _iso_files(handle)
+        files, dirs = _iso_entries(handle)
         result = {'iso': str(path), 'isoSize': path.stat().st_size,
-                  'fileCount': len(files), 'files': {}}
+                  'fileCount': len(files), 'directoryCount': len(dirs),
+                  'directories': dirs, 'files': {}}
         detected = None
         for wanted in ('PS3_GAME/PARAM.SFO', 'PS3_GAME/USRDIR/EBOOT.BIN',
                        'PS3_GAME/ICON0.PNG'):
@@ -309,8 +356,7 @@ def inspect_iso(path: Path) -> dict:
             if wanted == 'PS3_GAME/PARAM.SFO':
                 # Title ID from the SFO itself (any title, not one
                 # hardcoded ID); read is capped, SFOs are ~2 KiB.
-                handle.seek(entry['extents'][0][0] * _ISO_SECTOR)
-                data = handle.read(min(entry['size'], 1024 * 1024))
+                data = _iso_read_entry(handle, entry, 1024 * 1024)
                 detected = parse_sfo_title_id(data)
                 # Back-compat field for existing consumers.
                 info['containsBLES00758'] = b'BLES00758' in data
@@ -354,7 +400,27 @@ def extract_iso(path: Path, out_dir: Path) -> dict:
     extracted = skipped = total_bytes = 0
     executables = []
     with path.open('rb') as handle:
-        files = _iso_files(handle)
+        files, dirs = _iso_entries(handle)
+        for rel in dirs:
+            parts = rel.split('/')
+            for part in parts:
+                _iso_check_name(part)
+                if len(part) > 255 or part.split('.')[0].upper() \
+                        in _WINDOWS_RESERVED:
+                    raise ValueError(f'unsafe ISO path: {rel!r}')
+            dest = root.joinpath(*parts)
+            if dest.is_symlink():
+                dest.unlink()
+            # No symlinked ancestor may redirect the create outside.
+            cur = root
+            for part in parts:
+                cur = cur / part
+                if cur.is_symlink():
+                    raise ValueError(f'ISO path escapes output: {rel!r}')
+            dest.mkdir(parents=True, exist_ok=True)
+            if root not in dest.resolve().parents \
+                    and dest.resolve() != root:
+                raise ValueError(f'ISO path escapes output: {rel!r}')
         for rel, entry in sorted(files.items()):
             parts = rel.split('/')
             for part in parts:
@@ -366,10 +432,13 @@ def extract_iso(path: Path, out_dir: Path) -> dict:
             resolved = dest.resolve()
             if root not in resolved.parents:
                 raise ValueError(f'ISO path escapes output: {rel!r}')
+            cur = root
+            for part in parts[:-1]:
+                cur = cur / part
+                if cur.is_symlink():
+                    raise ValueError(f'ISO path escapes output: {rel!r}')
             dest.parent.mkdir(parents=True, exist_ok=True)
-            if dest.parent.resolve() != root.joinpath(*parts[:-1]).resolve() \
-                    and root not in dest.parent.resolve().parents \
-                    and dest.parent.resolve() != root:
+            if dest.parent.resolve() != root.joinpath(*parts[:-1]).resolve():
                 raise ValueError(f'ISO path escapes output: {rel!r}')
             if dest.is_symlink():
                 dest.unlink()  # never write through a planted link
@@ -406,7 +475,8 @@ def extract_iso(path: Path, out_dir: Path) -> dict:
                 executables.append({'path': rel, 'size': entry['size'],
                                     'sha256': sha256_file(dest)})
     return {'iso': str(path), 'outDir': str(out_dir),
-            'fileCount': len(files), 'extracted': extracted,
+            'fileCount': len(files), 'directoryCount': len(dirs),
+            'extracted': extracted,
             'skippedSameSize': skipped, 'skippedVerified': skipped,
             'totalBytes': total_bytes, 'executables': executables}
 
@@ -448,18 +518,83 @@ def _run_stage(name: str, argv: list[str], log_path: Path,
             cancel_token.check()
             returncode = proc.returncode
     if returncode != 0:
-        tail = log_path.read_text(encoding='utf-8', errors='ignore')[-4000:]
+        tail = log_path.read_text(encoding='utf-8', errors='replace')[-4000:]
         raise RuntimeError(f'{name} failed with exit {returncode}:\n{tail}')
 
 
+def ps3recomp_commit(tools_root: Path) -> str | None:
+    """Commit of a ps3recomp checkout, or None if undiscoverable.
+
+    Reads .git directly (no git binary needed on the user's machine;
+    bundled zips may instead carry a .ps3native-commit marker written
+    at packaging time).  Handles detached HEAD, branch refs, packed
+    refs, and .git-file worktrees.
+    """
+    root = Path(tools_root)
+    for marker in (".ps3native-commit", "PS3RECOMP_COMMIT"):
+        f = root / marker
+        if f.is_file() and not f.is_symlink():
+            text = f.read_text(encoding="utf-8", errors="replace").strip()
+            if re.fullmatch(r"[0-9a-f]{7,64}", text):
+                return text
+    git = root / ".git"
+    if git.is_file():
+        text = git.read_text(encoding="utf-8", errors="replace").strip()
+        if text.startswith("gitdir:"):
+            git = (root / text[7:].strip()).resolve()
+    head = git / "HEAD"
+    if not head.is_file():
+        return None
+    text = head.read_text(encoding="utf-8", errors="replace").strip()
+    if re.fullmatch(r"[0-9a-f]{40,64}", text):
+        return text
+    if text.startswith("ref:"):
+        ref = text[4:].strip()
+        if ".." in ref.split("/") or ref.startswith("/"):
+            return None
+        ref_file = git / ref
+        if ref_file.is_file():
+            value = ref_file.read_text(
+                encoding="utf-8", errors="replace").strip()
+            return value if re.fullmatch(r"[0-9a-f]{40,64}", value) else None
+        packed = git / "packed-refs"
+        if packed.is_file():
+            for line in packed.read_text(
+                    encoding="utf-8", errors="replace").splitlines():
+                parts = line.split()
+                if len(parts) == 2 and parts[1] == ref and \
+                        re.fullmatch(r"[0-9a-f]{40,64}", parts[0]):
+                    return parts[0]
+    return None
+
+
+def verify_ps3recomp_commit(tools_root: Path,
+                            expected: str | None) -> str | None:
+    """Raise if the checkout's known commit != profile pin.
+
+    Returns the discovered commit (None when the tree carries no
+    commit metadata -- caller fingerprints tool contents instead and
+    warns; a *known* mismatch is never silently accepted).
+    """
+    found = ps3recomp_commit(tools_root)
+    if expected and found and not (
+            found.startswith(expected) or expected.startswith(found)):
+        raise RuntimeError(
+            f"ps3recomp checkout at {tools_root} is commit {found}, "
+            f"profile pins {expected}; refusing to lift/link with a "
+            "different revision than the profile was verified against")
+    return found
+
+
 def lift_game(ps3recomp: Path, elf: Path, title_id: str, out: Path,
-              log=print, cancel_token=None) -> dict:
+              log=print, cancel_token=None,
+              expected_commit: str | None = None) -> dict:
     """Run pinned ps3recomp PPU/SPU lifters; raise on any failure.
 
     Generated guest code is game-derived: it stays in the private build
     directory and must never be committed to the public engine repo.
     """
-    if not TITLE_ID_RE.match(str(title_id)):
+    if not TITLE_ID_RE.fullmatch(str(title_id)):
         raise ValueError(f'invalid title id: {title_id!r}')
     tools = Path(ps3recomp) / 'tools'
     required = ['ppu_loader.py', 'ppu_lifter.py', 'gen_hle_nids.py',
@@ -477,9 +612,17 @@ def lift_game(ps3recomp: Path, elf: Path, title_id: str, out: Path,
         magic = handle.read(4)
     if magic != b'\x7fELF':
         raise RuntimeError(f'Not a decrypted ELF: {elf}')
+    verify_ps3recomp_commit(Path(ps3recomp), expected_commit)
     out = Path(out)
-    loader, recompiled = out / 'loader', out / 'recompiled'
-    spu_images, spu = out / 'spu-images', out / 'spu'
+    out.mkdir(parents=True, exist_ok=True)
+    # Stage into a fresh dir and swap in only on success: re-lifting
+    # a new revision over an old lift used to leave stale chunks/SPU
+    # images from the previous revision mixed into the new sources,
+    # and a failed lift destroyed the previous good lift.
+    staging = out / '.lift-staging'
+    shutil.rmtree(staging, ignore_errors=True)
+    loader, recompiled = staging / 'loader', staging / 'recompiled'
+    spu_images, spu = staging / 'spu-images', staging / 'spu'
     for directory in (loader, recompiled, spu_images, spu):
         directory.mkdir(parents=True, exist_ok=True)
     py = sys.executable
@@ -501,23 +644,60 @@ def lift_game(ps3recomp: Path, elf: Path, title_id: str, out: Path,
                       f'ps3native_{title_id.lower()}_spu_register_all',
                       '--constructor', '--title', title_id]),
     ]
-    for name, argv in stages:
-        if cancel_token is not None:
-            cancel_token.check()
-        log(f'[lift:{name}] ' + ' '.join(argv))
-        _run_stage(name, argv, out / f'{name}.log',
-                   cancel_token=cancel_token)
-    manifest = {
-        'titleId': title_id,
-        'elf': str(elf),
-        'elfSha256': sha256_file(elf),
-        'ppuChunks': sorted(path.name
-                            for path in recompiled.glob('ppu_recomp_*.cpp')),
-        'spuImages': sorted(path.name for path in spu_images.glob('*.elf')),
-        'privateGuestCode': True,
-    }
-    (out / 'lift-manifest.json').write_text(
-        json.dumps(manifest, indent=2) + '\n', encoding='utf-8')
+    import shlex as _shlex
+    try:
+        for name, argv in stages:
+            if cancel_token is not None:
+                cancel_token.check()
+            log(f'[lift:{name}] ' + _shlex.join(argv))
+            _run_stage(name, argv, staging / f'{name}.log',
+                       cancel_token=cancel_token)
+        if not any(recompiled.glob('ppu_recomp_*.cpp')):
+            raise RuntimeError('lift produced no PPU chunks')
+        manifest = {
+            'titleId': title_id,
+            'elf': str(elf),
+            'elfSha256': sha256_file(elf),
+            'ps3recompCommit': ps3recomp_commit(Path(ps3recomp)),
+            'ppuChunks': sorted(
+                path.name for path in recompiled.glob('ppu_recomp_*.cpp')),
+            'spuImages': sorted(
+                path.name for path in spu_images.glob('*.elf')),
+            'privateGuestCode': True,
+        }
+        (staging / 'lift-manifest.json').write_text(
+            json.dumps(manifest, indent=2) + '\n', encoding='utf-8')
+    except BaseException:
+        shutil.rmtree(staging, ignore_errors=True)
+        raise
+    # Swap staged subdirs in (same filesystem); keep backups until
+    # every swap lands so a failure mid-swap can roll back.
+    backups = []
+    try:
+        for name in ('loader', 'recompiled', 'spu-images', 'spu'):
+            dest, staged = out / name, staging / name
+            backup = out / f'.{name}.old'
+            shutil.rmtree(backup, ignore_errors=True)
+            if dest.exists() or dest.is_symlink():
+                dest.replace(backup)
+                backups.append((dest, backup))
+            staged.replace(dest)
+        for name, _argv in stages:
+            src = staging / f'{name}.log'
+            if src.is_file():
+                src.replace(out / f'{name}.log')
+        (staging / 'lift-manifest.json').replace(
+            out / 'lift-manifest.json')
+    except BaseException:
+        for dest, backup in backups:
+            if backup.exists():
+                shutil.rmtree(dest, ignore_errors=True)
+                backup.replace(dest)
+        raise
+    finally:
+        for _dest, backup in backups:
+            shutil.rmtree(backup, ignore_errors=True)
+        shutil.rmtree(staging, ignore_errors=True)
     return manifest
 
 
@@ -558,34 +738,50 @@ def command_doctor(_args: argparse.Namespace) -> int:
 
 
 def command_inspect(args: argparse.Namespace) -> int:
-    profile = load_profile(Path(args.profile))
+    try:
+        profile = load_profile(Path(args.profile))
+    except (ProfileError, OSError) as exc:
+        print(f'Invalid profile: {exc}')
+        return 1
     results = inspect_game(profile, Path(args.game_dir))
     detected_title_id = inspect_title_id(Path(args.game_dir))
     print(json.dumps({"profile": profile, "detectedTitleId": detected_title_id, "executables": results}, indent=2))
-    title_matches = detected_title_id in (None, profile["titleId"])
+    title_matches = detected_title_id == profile["titleId"]
     return 0 if title_matches and all(item["matches"] for item in results) else 1
 
 
 def command_plan(args: argparse.Namespace) -> int:
-    profile = load_profile(Path(args.profile))
+    """Prepare output layout + a *plan* manifest.
+
+    Never writes build-manifest.json/INSTALL.txt: those belong to a
+    real pipeline build, and plan used to clobber them with a manifest
+    claiming an IPA that was never produced.
+    """
+    try:
+        profile = load_profile(Path(args.profile))
+    except (ProfileError, OSError) as exc:
+        print(f'Invalid profile: {exc}')
+        return 1
     game_dir = Path(args.game_dir)
     results = inspect_game(profile, game_dir)
     title_id = profile["titleId"]
+    detected = inspect_title_id(game_dir)
     output = Path(args.out) / title_id
     data_dir = output / "data"
     data_dir.mkdir(parents=True, exist_ok=True)
     (data_dir / "dev_hdd0").mkdir(exist_ok=True)
     (data_dir / "savedata").mkdir(exist_ok=True)
-
+    ready = detected == title_id and all(
+        item["matches"] for item in results)
     manifest = {
-        "builder": "PS3Native desktop builder",
+        "builder": "PS3Native desktop builder (plan only)",
         "builderHost": platform.system(),
         "titleId": title_id,
         "region": profile["region"],
         "appVersion": profile["appVersion"],
         "format": profile["format"],
         "profileStatus": profile["status"],
-        "detectedTitleId": inspect_title_id(game_dir),
+        "detectedTitleId": detected,
         "executables": results,
         "stages": [
             "identify-and-verify-dump",
@@ -597,30 +793,29 @@ def command_plan(args: argparse.Namespace) -> int:
             "package-unsigned-ipa",
             "prepare-data-folder",
         ],
-        "outputs": {
+        "plannedOutputs": {
             "ipa": f"{title_id}-PS3Native.ipa",
             "data": "data/",
         },
-        "readyToCompile": inspect_title_id(game_dir) in (None, title_id) and all(item["matches"] for item in results),
+        "ipa": None,
+        "readyToCompile": ready,
     }
-    (output / "build-manifest.json").write_text(
-        json.dumps(manifest, indent=2) + "\n", encoding="utf-8"
-    )
-    (output / "INSTALL.txt").write_text(
-        "PS3Native output\n"
-        "================\n\n"
-        f"1. Sign and install {title_id}-PS3Native.ipa on the iPhone.\n"
-        "2. Copy the data folder to the app's Documents folder.\n"
-        "3. Launch the game app; do not rename the data folder.\n",
-        encoding="utf-8",
-    )
+    (output / "plan-manifest.json").write_text(
+        json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+    (output / "PLAN.txt").write_text(
+        "PS3Native plan (no IPA built yet)\n"
+        "=================================\n\n"
+        f"Planned IPA: {title_id}-PS3Native.ipa (not produced by plan).\n"
+        "Run the app Build to produce the IPA + data folder, then sign "
+        "with your external signing app.\n",
+        encoding="utf-8")
     print(f"Output layout prepared: {output}")
-    print(f"Ready to compile: {manifest['readyToCompile']}")
-    if not manifest["readyToCompile"]:
-        print("Executable hashes do not match the profile; compilation is blocked.")
+    print(f"Ready to compile: {ready}")
+    if not ready:
+        print("Title/executable hashes do not match the profile; "
+              "compilation is blocked.")
         return 1
     return 0
-
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="ps3native-builder")

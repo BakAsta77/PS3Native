@@ -1,5 +1,6 @@
 import Combine
 import CoreImage
+import ImageIO
 import Foundation
 import SwiftUI
 import UIKit
@@ -21,6 +22,12 @@ struct GameInfo: Equatable {
     var version: String?
     var icon: UIImage?
     var heroImage: UIImage?
+    /// Accent computed once at load (see GameInfoLoader): the old
+    /// computed property ran CoreImage + a fresh CIContext on every
+    /// SwiftUI body evaluation that touched it.
+    var accentRed: Double = 1
+    var accentGreen: Double = 1
+    var accentBlue: Double = 1
     /// Human-readable folder the data was found in, for the UI/log.
     var sourceDescription: String?
 
@@ -40,25 +47,7 @@ struct GameInfo: Equatable {
     /// ICON0 (universal HUD/launcher, only name/icon/accent vary
     /// per title). Falls back to neutral white glass.
     var accentColor: Color {
-        guard let icon, let ci = CIImage(image: icon) else {
-            return .white
-        }
-        let filter = CIFilter(name: "CIAreaAverage",
-                              parameters: [kCIInputImageKey: ci,
-                                           kCIInputExtentKey:
-                                            CIVector(cgRect: ci.extent)])
-        guard let out = filter?.outputImage else { return .white }
-        var pixel = [UInt8](repeating: 0, count: 4)
-        CIContext().render(out, toBitmap: &pixel, rowBytes: 4,
-                           bounds: CGRect(x: 0, y: 0, width: 1, height: 1),
-                           format: .RGBA8,
-                           colorSpace: CGColorSpaceCreateDeviceRGB())
-        // Brighten dark averages so the accent reads on black.
-        func lift(_ v: UInt8) -> Double {
-            min(1.0, Double(v) / 255.0 * 1.6 + 0.25)
-        }
-        return Color(red: lift(pixel[0]), green: lift(pixel[1]),
-                     blue: lift(pixel[2]))
+        Color(red: accentRed, green: accentGreen, blue: accentBlue)
     }
 
     static func == (lhs: GameInfo, rhs: GameInfo) -> Bool {
@@ -67,6 +56,9 @@ struct GameInfo: Equatable {
             && lhs.sourceDescription == rhs.sourceDescription
             && (lhs.icon == nil) == (rhs.icon == nil)
             && (lhs.heroImage == nil) == (rhs.heroImage == nil)
+            && lhs.accentRed == rhs.accentRed
+            && lhs.accentGreen == rhs.accentGreen
+            && lhs.accentBlue == rhs.accentBlue
     }
 }
 
@@ -117,15 +109,71 @@ final class GameInfoLoader: ObservableObject {
             }
             let hero = firstExisting(
                 in: dir, names: ["PIC1.PNG", "pic1.png", "PIC1.JPG"], fm: fm)
+            let iconImage = icon.flatMap {
+                loadImage($0, maxBytes: 8 * 1024 * 1024, maxDimension: 512)
+            }
+            let accent = accentComponents(for: iconImage)
             return GameInfo(
-                title: ParamSFO.title(from: fields),
-                titleID: fields["TITLE_ID"],
-                version: fields["APP_VER"],
-                icon: icon.flatMap { UIImage(contentsOfFile: $0.path) },
-                heroImage: hero.flatMap { UIImage(contentsOfFile: $0.path) },
+                title: ParamSFO.title(from: fields).map {
+                    String($0.prefix(128))
+                },
+                titleID: fields["TITLE_ID"].map { String($0.prefix(32)) },
+                version: fields["APP_VER"].map { String($0.prefix(32)) },
+                icon: iconImage,
+                heroImage: hero.flatMap {
+                    loadImage($0, maxBytes: 16 * 1024 * 1024,
+                              maxDimension: 1920)
+                },
+                accentRed: accent.r, accentGreen: accent.g,
+                accentBlue: accent.b,
                 sourceDescription: dir.lastPathComponent)
         }
         return .empty
+    }
+
+    /// Bounded image load: file-size cap + ImageIO thumbnail, so a
+    /// huge/corrupt ICON0 cannot decode gigabytes on the main
+    /// thread during refresh.
+    private static func loadImage(_ url: URL, maxBytes: Int64,
+                                  maxDimension: Int) -> UIImage? {
+        let fm = FileManager.default
+        guard let size = (try? fm.attributesOfItem(atPath: url.path))?[
+                .size] as? NSNumber,
+              size.int64Value <= maxBytes,
+              let source = CGImageSourceCreateWithURL(url as CFURL, nil)
+        else { return nil }
+        let options: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceThumbnailMaxPixelSize: maxDimension,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+        ]
+        guard let cg = CGImageSourceCreateThumbnailAtIndex(
+            source, 0, options as CFDictionary) else { return nil }
+        return UIImage(cgImage: cg)
+    }
+
+    private static let ciContext = CIContext()
+    private static func accentComponents(
+        for icon: UIImage?
+    ) -> (r: Double, g: Double, b: Double) {
+        guard let icon, let ci = CIImage(image: icon) else {
+            return (1, 1, 1)
+        }
+        let filter = CIFilter(name: "CIAreaAverage",
+                              parameters: [kCIInputImageKey: ci,
+                                           kCIInputExtentKey:
+                                            CIVector(cgRect: ci.extent)])
+        guard let out = filter?.outputImage else { return (1, 1, 1) }
+        var pixel = [UInt8](repeating: 0, count: 4)
+        ciContext.render(out, toBitmap: &pixel, rowBytes: 4,
+                         bounds: CGRect(x: 0, y: 0, width: 1, height: 1),
+                         format: .RGBA8,
+                         colorSpace: CGColorSpaceCreateDeviceRGB())
+        // Brighten dark averages so the accent reads on black.
+        func lift(_ v: UInt8) -> Double {
+            min(1.0, Double(v) / 255.0 * 1.6 + 0.25)
+        }
+        return (lift(pixel[0]), lift(pixel[1]), lift(pixel[2]))
     }
 
     private static func firstExisting(
@@ -165,7 +213,10 @@ enum ParamSFO {
               let keyTable = u32(8),
               let dataTable = u32(12),
               let count = u32(16),
-              count >= 0, count <= 512 else {
+              count >= 0, count <= 512,
+              keyTable >= 20, keyTable <= bytes.count,
+              dataTable >= 20, dataTable <= bytes.count,
+              20 + count * 16 <= bytes.count else {
             return [:]
         }
 
@@ -175,18 +226,22 @@ enum ParamSFO {
             guard let keyOffset = u16(entry),
                   let format = u16(entry + 2),
                   let length = u32(entry + 4),
-                  let dataOffset = u32(entry + 12) else { continue }
+                  let maxLength = u32(entry + 8),
+                  let dataOffset = u32(entry + 12),
+                  length <= maxLength, length <= 4096 else { continue }
             // 0x0204 = UTF-8 string, 0x0200 = UTF-8 (special).
             guard format == 0x0204 || format == 0x0200 else { continue }
 
             // Key: NUL-terminated ASCII in the key table.
             var keyBytes: [UInt8] = []
             var k = keyTable + keyOffset
+            guard k < dataTable || dataTable < keyTable else { continue }
             while k < bytes.count, bytes[k] != 0, keyBytes.count < 64 {
                 keyBytes.append(bytes[k])
                 k += 1
             }
-            guard !keyBytes.isEmpty,
+            // Key must actually terminate, not run into the cap.
+            guard k < bytes.count, bytes[k] == 0, !keyBytes.isEmpty,
                   let key = String(bytes: keyBytes, encoding: .ascii)
             else { continue }
 
@@ -200,8 +255,8 @@ enum ParamSFO {
                 valueBytes = Array(valueBytes[..<nul])
             }
             if let value = String(bytes: valueBytes, encoding: .utf8),
-               !value.isEmpty {
-                fields[key] = value
+               !value.isEmpty, fields[key] == nil {
+                fields[key] = value // first wins: deterministic
             }
         }
         return fields

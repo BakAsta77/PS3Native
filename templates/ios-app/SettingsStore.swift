@@ -220,7 +220,7 @@ final class SettingsStore: ObservableObject {
     @Published var settings: LauncherSettings {
         didSet {
             guard settings != oldValue else { return }
-            persist()
+            schedulePersist()
         }
     }
     /// Set when the JSON config could not be written, so the UI can
@@ -228,6 +228,7 @@ final class SettingsStore: ObservableObject {
     @Published private(set) var configWriteError: String?
 
     private let defaults: UserDefaults
+    private var persistWork: DispatchWorkItem?
     private static let defaultsKey = "ps3native.launcherSettings.v1"
 
     /// `Documents/ps3native-settings.json` — guest entry reads this.
@@ -256,8 +257,26 @@ final class SettingsStore: ObservableObject {
         persist()
     }
 
-    /// Write both stores. Safe to call right before PLAY.
+    /// Debounced persist for UI changes: a slider drag fires didSet
+    /// per tick, and each persist is a UserDefaults write + atomic
+    /// JSON file write.
+    private func schedulePersist() {
+        persistWork?.cancel()
+        let work = DispatchWorkItem { [weak self] in self?.persist() }
+        persistWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.3,
+                                      execute: work)
+    }
+
+    /// Write both stores immediately. Safe to call right before
+    /// PLAY (cancels any pending debounced write).
     func persist() {
+        persistWork?.cancel()
+        persistWork = nil
+        if !Thread.isMainThread {
+            DispatchQueue.main.async { [weak self] in self?.persist() }
+            return
+        }
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
         guard let data = try? encoder.encode(settings) else { return }

@@ -8,6 +8,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "builder"))
 import pipeline  # noqa: E402
 
 LV2 = """
+#include "ps3emu/log_first.h"
+        if (code == 128) spu_channel_write(&spu->ch_in_mbox, result);
+        if (code < 64) spu_channel_write(&spu->ch_in_mbox, result);
         if (spu_channel_has_data(&c->ch_in_mbox)) {
             spu_ch_wake(c);
             int waited = 0;
@@ -28,9 +31,12 @@ CH = """
 class MultistreamPatchTests(unittest.TestCase):
     def test_mailbox_fifo_depth4(self):
         out = pipeline.patched_lv2_register_text(LV2, Path("/tmp"))
-        self.assertIn("4-deep hardware FIFO", out)
-        self.assertIn("c->ch_in_mbox.count < 4u", out)
+        self.assertIn("SPU_IN_MBOX_HW_DEPTH", out)
+        self.assertIn("ps3native_spu_channel_try_write", out)
+        self.assertIn("ps3native_spu_channel_push_front", out)
         self.assertNotIn("spu_channel_write(&c->ch_in_mbox, val)", out)
+        self.assertNotIn("spu_channel_write(&spu->ch_in_mbox, result)", out)
+        self.assertIn("write_spu_mb", out)  # mailbox log restored
         self.assertIn("CELL_EBUSY", out)
 
     def test_mailbox_anchor_missing_blocks(self):

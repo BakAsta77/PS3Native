@@ -194,7 +194,9 @@ def _validate_root(tools_root: Path) -> Path:
             "libs/, runtime/ and include/)")
     missing = [rel for rel in
                ("include", "runtime", "runtime/diag", "runtime/ppu",
-                "runtime/spu", "third_party/at3_stub")
+                "runtime/spu", "runtime/memory", "runtime/syscalls",
+                "runtime/platform", "runtime/prx",
+                "third_party/at3_stub")
                + tuple(f"libs/{d}" for d in HLE_LIB_DIRS)
                if not (root / rel).is_dir()]
     if missing:
@@ -235,10 +237,20 @@ def runtime_sources(tools_root: Path) -> list[Path]:
     root = _validate_root(tools_root)
     selected: set[Path] = set()
 
+    root_resolved = root.resolve()
+
     def add_glob(base: Path, patterns: tuple[str, ...]) -> None:
         for pattern in patterns:
             for path in base.rglob(pattern):
+                if path.is_symlink():
+                    # A symlinked TU silently links code from outside
+                    # the pinned tree; refuse rather than follow.
+                    raise FileNotFoundError(
+                        f"ps3recomp runtime source is a symlink: {path}")
                 if path.is_file():
+                    if root_resolved not in path.resolve().parents:
+                        raise FileNotFoundError(
+                            f"ps3recomp runtime source escapes tree: {path}")
                     rel = path.relative_to(root)
                     if not _excluded(rel):
                         selected.add(rel)
@@ -249,7 +261,8 @@ def runtime_sources(tools_root: Path) -> list[Path]:
     add_glob(root / "runtime", ("*.c", "*.cpp"))
 
     missing = [rel for rel in EXPLICIT_SOURCES
-               if not (root / rel).is_file()]
+               if not (root / rel).is_file()
+               or (root / rel).is_symlink()]
     if missing:
         raise FileNotFoundError(
             f"ps3recomp tools root {root} is missing expected "
@@ -303,7 +316,13 @@ def runtime_include_dirs(tools_root: Path) -> list[Path]:
     seen = {STUB_INCLUDE_DIR}
     for rel in rel_dirs:
         path = root / rel
-        if path.is_dir() and path not in seen:
+        if not path.is_dir():
+            # Silently dropping an include dir turns a wrong/incomplete
+            # tree into confusing missing-header compile errors (or,
+            # worse, a same-named stub header winning).
+            raise FileNotFoundError(
+                f"ps3recomp include dir missing: {path}")
+        if path not in seen:
             seen.add(path)
             dirs.append(path)
     return dirs

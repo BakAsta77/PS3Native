@@ -40,9 +40,10 @@ def fake_tools(root: Path) -> Path:
         "reg.parent.mkdir(parents=True,exist_ok=True)\n"
         "reg.write_text(f'void {prefix}_jobmods_register_all(void){{}}')\n")
     (tools / "extract_jobmods.py").write_text(
-        "import pathlib,sys\n"
+        "import pathlib,struct,sys\n"
         "out=pathlib.Path(sys.argv[sys.argv.index('--out')+1]); out.mkdir(parents=True,exist_ok=True)\n"
-        "(out/'jobmod_fake.bin').write_bytes(b'x'*64)\n")
+        "raw=bytearray(0x200); struct.pack_into('>II',raw,0x10,0x40,0x220); raw[0x20:0x24]=b'\\xc0\\xde\\xc0\\xde'; struct.pack_into('>I',raw,0x28,0x4000)\n"
+        "(out/'jobmod_fake.bin').write_bytes(bytes(raw))\n")
     return root
 
 
@@ -65,7 +66,8 @@ class OverlayTests(unittest.TestCase):
             self.assertEqual(info["modules"], 1)
             srcs = spu_overlays.overlay_sources(base / "lift")
             self.assertEqual([s.name for s in srcs],
-                             ["spu_recomp.c", "spu_audio_overlays.c"])
+                             ["spu_recomp.c", "register.c",
+                              "spu_audio_overlays.c"])
             self.assertIn("ps3native_bles00758_jobmods_register_all",
                           srcs[-1].read_text())
 

@@ -100,6 +100,24 @@ def make_fake_ps3recomp(root: Path) -> Path:
     return root
 
 
+class TbdStubTests(unittest.TestCase):
+    def test_tbd_exports_indentation(self):
+        # lld rejects a .tbd whose exports-item `symbols:` is not
+        # aligned with `targets:` (malformed TAPI) -- that broke
+        # every guest link. Pin the structure without needing LLVM;
+        # the full-pipeline tests prove lld accepts the files.
+        for name in ("libSystem.tbd", "libc++.tbd"):
+            lines = (ROOT / "app" / "stubs" / name).read_text().splitlines()
+            item = next(i for i, ln in enumerate(lines)
+                        if ln.strip().startswith("- targets:"))
+            targets_indent = lines[item].index("targets:")
+            symbols = next(ln for ln in lines[item + 1:]
+                           if ln.strip().startswith("symbols:"))
+            self.assertEqual(symbols.index("symbols:"), targets_indent,
+                             name)
+            self.assertIn("install-name:", "\n".join(lines), name)
+
+
 class PipelineTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -116,7 +134,7 @@ class PipelineTests(unittest.TestCase):
         self.tmp.cleanup()
 
     def build(self, **kw):
-        kw.setdefault("shell_ipa", self.base / "no-shell.ipa")
+        kw.setdefault("shell_ipa", None)
         return pipeline.build_game(self.iso, self.profile, self.work,
                                    self.out, log=self.logs.append, **kw)
 
@@ -331,7 +349,8 @@ class GuestLoaderBootTests(unittest.TestCase):
                       self.swift)
         # Entry 0 (async) keeps .running + starts the poll; the old
         # unconditional .entryRan on return is gone from play().
-        self.assertIn("handleEntryReturn(code)", self.swift)
+        self.assertIn("handleEntryReturn(code, generation: generation)",
+                      self.swift)
         self.assertIn("status = .running", self.swift)
         self.assertIn("finishExited(rc:", self.swift)
         self.assertNotIn("self?.status = .entryRan(code)", self.swift)
@@ -360,7 +379,11 @@ def make_shell_ipa(path: Path, guest: bytes | None = None) -> None:
         info.external_attr = 0o755 << 16
         info.create_system = 3
         z.writestr(info, b"\xcf\xfa\xed\xfeshell-binary")
-        z.writestr("Payload/PS3Native.app/Info.plist", b"<plist/>")
+        import plistlib as _pl
+        z.writestr("Payload/PS3Native.app/Info.plist", _pl.dumps({
+            "CFBundleExecutable": "PS3Native",
+            "CFBundleIdentifier": "com.banana.ps3native.shell",
+            "CFBundleName": "PS3Native"}))
         if guest is not None:
             z.writestr("Payload/PS3Native.app/guest.dylib", guest)
         z.writestr("iTunesMetadata.plist", b"drop-me")
@@ -492,6 +515,8 @@ class GameIdentityTests(unittest.TestCase):
                     z.read("Payload/PS3Native.app/Info.plist"))
                 self.assertEqual(plist["CFBundleDisplayName"],
                                  "Bakugan Battle Brawlers")
+                self.assertEqual(plist["CFBundleIdentifier"],
+                                 "com.banana.ps3native.bles00758")
                 self.assertEqual(
                     plist["CFBundleIcons"]["CFBundlePrimaryIcon"]
                     ["CFBundleIconFiles"],

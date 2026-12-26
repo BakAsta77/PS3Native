@@ -105,11 +105,11 @@ int main(void)
     CHECK(ps3native_guest_presented() == 2, "presented after clear");
     CHECK(pixel_at(32, 32) == 0xFF0000FFu,
           "centre after blue clear = %08X", pixel_at(32, 32));
-    /* Flip with nothing drawn still publishes: counter advances
-     * (guest alive, static frame), pixels + presented unchanged. */
+    /* Clean flip: counter is pixels-version, must NOT advance
+     * (shell would re-upload unchanged frame / inflate FPS). */
     ps3native_present_frame();
-    CHECK(ps3native_guest_frame_counter() == 3,
-          "empty flip publish did not advance counter");
+    CHECK(ps3native_guest_frame_counter() == 2,
+          "clean flip advanced counter");
     CHECK(ps3native_guest_presented() == 2,
           "empty flip counted as presented-with-pixels");
     CHECK(pixel_at(32, 32) == 0xFF0000FFu,
@@ -146,7 +146,7 @@ int main(void)
     s_backend->draw_arrays(s_backend->userdata,
                            RSX_PRIMITIVE_TRIANGLE_STRIP, 0, 4);
     ps3native_present_frame();
-    CHECK(ps3native_guest_frame_counter() == 4, "counter after quad");
+    CHECK(ps3native_guest_frame_counter() == 3, "counter after quad");
     CHECK(ps3native_guest_presented() == 3, "presented after quad");
     CHECK(ps3native_guest_draws() == 1, "draws after quad");
     u32 left = pixel_at(16, 32), right = pixel_at(48, 32);
@@ -160,9 +160,11 @@ int main(void)
     put_vec4(0x1040, 0, -1, 0, 1);
     put_vec4(0x1050, 1, -1, 0, 1);
     put_vec4(0x1060, 1,  1, 0, 1);
-    /* u16 BE indices 4,5,6 at 0x8000; type bits [7:4] = 1. */
+    /* u16 BE indices 4,5,6 at 0x8000.  Format lives in
+     * index_array_dma: location [3:0]=0 local, type [7:4]=1 u16. */
     vm_base[0x8001] = 4; vm_base[0x8003] = 5; vm_base[0x8005] = 6;
-    st.index_array_offset = 0x8000u | 0x10u;
+    st.index_array_offset = 0x8000u;
+    st.index_array_dma = 0x10u;
     st.vertex_attribs[3].enabled = 0;
     st.vertex_attribs[8].enabled = 0;
     st.vertex_data4f[3][0] = 0; st.vertex_data4f[3][1] = 1;
@@ -256,6 +258,150 @@ int main(void)
               px[0], px[1], px[2], px[3]);
     }
     st.surface_color_offset[0] = 0;
+
+    /* Clear RB order: R-only partial clear (0x10) over blue keeps
+     * B, adds R -> magenta; B-only (0x40) over red keeps R. */
+    s_backend->clear(s_backend->userdata, 0xF1, 0xFF0000FFu, 1.0f, 0);
+    s_backend->clear(s_backend->userdata, 0x11, 0xFFFF0000u, 1.0f, 0);
+    ps3native_present_frame();
+    CHECK(pixel_at(32, 32) == 0xFFFF00FFu,
+          "R-only clear = %08X, want magenta", pixel_at(32, 32));
+
+    /* color_mask=0 writes nothing (depth-only pass). */
+    st.color_mask = 0;
+    st.vertex_attribs[3].enabled = 1;
+    s_backend->draw_arrays(s_backend->userdata,
+                           RSX_PRIMITIVE_TRIANGLE_STRIP, 0, 4);
+    ps3native_present_frame();
+    CHECK(pixel_at(16, 32) == 0xFFFF00FFu,
+          "color_mask=0 leaked colour: %08X", pixel_at(16, 32));
+    st.color_mask = 0x01010101u;
+
+    /* force_identity: garbage MVP constants (scale 100) make every
+     * vertex fail; identity retry must still draw the quad. */
+    s_backend->clear(s_backend->userdata, 0xF1, 0xFF000000u, 1.0f, 0);
+    st.vertex_constants[0][0] = 100.0f;
+    st.vertex_constants[1][1] = 100.0f;
+    st.vertex_constants[2][2] = 1.0f;
+    st.vertex_constants[3][3] = 1.0f;
+    s_backend->draw_arrays(s_backend->userdata,
+                           RSX_PRIMITIVE_TRIANGLE_STRIP, 0, 4);
+    ps3native_present_frame();
+    CHECK(((pixel_at(16, 32) >> 16) & 0xFFu) > 200,
+          "force_identity retry did not draw: %08X", pixel_at(16, 32));
+    memset(&st.vertex_constants, 0, sizeof st.vertex_constants);
+
+    /* Scanout stale/unchanged: magenta scanout wins over a black
+     * clear, again after a second black clear (unchanged checksum
+     * must not publish the clear), and disappears when the display
+     * buffer goes black instead of lingering forever. */
+    s_scan_off = 0x40000; s_scan_pitch = 64 * 4; s_scan_w = 64; s_scan_h = 64;
+    for (int i = 0; i < 64 * 64; i++) {
+        vm_base[0x40000 + i * 4 + 0] = 0xFF;
+        vm_base[0x40000 + i * 4 + 1] = 0xFF;
+        vm_base[0x40000 + i * 4 + 2] = 0x00;
+        vm_base[0x40000 + i * 4 + 3] = 0xFF;
+    }
+    s_backend->clear(s_backend->userdata, 0xF1, 0xFF000000u, 1.0f, 0);
+    ps3native_present_frame();
+    CHECK(pixel_at(32, 32) == 0xFFFF00FFu,
+          "scanout after black clear = %08X", pixel_at(32, 32));
+    s_backend->clear(s_backend->userdata, 0xF1, 0xFF000000u, 1.0f, 0);
+    ps3native_present_frame();
+    CHECK(pixel_at(32, 32) == 0xFFFF00FFu,
+          "unchanged scanout lost after 2nd clear = %08X",
+          pixel_at(32, 32));
+    memset(vm_base + 0x40000, 0, 64 * 64 * 4);
+    ps3native_present_frame();
+    CHECK(pixel_at(32, 32) == 0xFF000000u,
+          "stale scanout kept after going black = %08X",
+          pixel_at(32, 32));
+    s_scan_w = 0;
+
+    /* Texture EA cap: a wrapped/huge texture offset must be refused
+     * (untextured white quad), not read out of the guest arena. */
+    st.vertex_attribs[3].enabled = 1;
+    st.vertex_attribs[8].enabled = 1;
+    st.textures[0].control0 = 0x80000000u;
+    st.textures[0].offset = 0xFFFFFFF0u;
+    s_backend->clear(s_backend->userdata, 0xF1, 0xFF000000u, 1.0f, 0);
+    s_backend->draw_arrays(s_backend->userdata,
+                           RSX_PRIMITIVE_TRIANGLE_STRIP, 0, 4);
+    ps3native_present_frame();
+    CHECK(pixel_at(16, 32) == 0xFFFFFFFFu,
+          "huge-EA texture not refused: %08X", pixel_at(16, 32));
+    st.textures[0].offset = 0x2000;
+
+    /* Pitch is part of the texture identity: same offset/format,
+     * pitch 16 (tight red rows) then pitch 32 (rows land on blue). */
+    for (int i = 0; i < 256; i++) {
+        u8 *px = vm_base + 0x3000 + i * 4;
+        px[0] = 0xFF; px[1] = 0xFF; px[2] = 0; px[3] = 0; /* red */
+    }
+    for (int r = 2; r < 4; r++)
+        for (int i = 0; i < 4; i++) {
+            u8 *px = vm_base + 0x3000 + r * 32 + i * 4;
+            px[0] = 0xFF; px[1] = 0; px[2] = 0; px[3] = 0xFF; /* blue */
+        }
+    st.textures[0].offset = 0x3000;
+    st.textures[0].format = 1u | (0xA5u << 8); /* local, linear A8R8G8B8 */
+    st.textures[0].control3 = 16;
+    s_backend->clear(s_backend->userdata, 0xF1, 0xFF000000u, 1.0f, 0);
+    s_backend->draw_arrays(s_backend->userdata,
+                           RSX_PRIMITIVE_TRIANGLE_STRIP, 0, 4);
+    ps3native_present_frame();
+    CHECK(((pixel_at(16, 8) >> 16) & 0xFFu) > 200,
+          "pitch16 texture should be red: %08X", pixel_at(16, 8));
+    st.textures[0].control3 = 32;
+    s_backend->clear(s_backend->userdata, 0xF1, 0xFF000000u, 1.0f, 0);
+    s_backend->draw_arrays(s_backend->userdata,
+                           RSX_PRIMITIVE_TRIANGLE_STRIP, 0, 4);
+    ps3native_present_frame();
+    CHECK((pixel_at(16, 56) & 0xFFu) > 200 &&
+          ((pixel_at(16, 56) >> 16) & 0xFFu) < 60,
+          "pitch32 texture bottom should be blue: %08X",
+          pixel_at(16, 56));
+    st.textures[0].offset = 0x2000;
+    st.textures[0].format = 1u | (0x86u << 8);
+    st.textures[0].control3 = 0;
+
+    /* NaN vertex colour must not reach a float->int cast (UB) or
+     * poison the framebuffer. */
+    st.vertex_attribs[3].enabled = 0;
+    st.vertex_attribs[8].enabled = 0;
+    {
+        u32 nan_bits = 0x7FC00000u;
+        memcpy(&st.vertex_data4f[3][0], &nan_bits, 4);
+    }
+    st.vertex_data4f[3][1] = 0; st.vertex_data4f[3][2] = 0;
+    st.vertex_data4f[3][3] = 1;
+    s_backend->clear(s_backend->userdata, 0xF1, 0xFF000000u, 1.0f, 0);
+    s_backend->draw_arrays(s_backend->userdata,
+                           RSX_PRIMITIVE_TRIANGLE_STRIP, 0, 4);
+    ps3native_present_frame();
+    CHECK(pixel_at(16, 32) == 0xFF000000u,
+          "NaN colour frame = %08X, want opaque black",
+          pixel_at(16, 32));
+
+    /* Alpha-discarded pixels must not write depth: red alpha-0 quad
+     * at z=0, then green alpha-1 quad at the same z must still pass
+     * LESS against the cleared depth. */
+    st.depth_test_enable = 1; st.depth_func = 0x0201; st.depth_mask = 1;
+    st.alpha_test_enable = 1; st.alpha_func = 0x0204; st.alpha_ref = 128;
+    s_backend->clear(s_backend->userdata, 0xF1, 0xFF000000u, 1.0f, 0);
+    st.vertex_data4f[3][0] = 1; st.vertex_data4f[3][1] = 0;
+    st.vertex_data4f[3][2] = 0; st.vertex_data4f[3][3] = 0;
+    s_backend->draw_arrays(s_backend->userdata,
+                           RSX_PRIMITIVE_TRIANGLE_STRIP, 0, 4);
+    st.vertex_data4f[3][0] = 0; st.vertex_data4f[3][1] = 1;
+    st.vertex_data4f[3][3] = 1;
+    s_backend->draw_arrays(s_backend->userdata,
+                           RSX_PRIMITIVE_TRIANGLE_STRIP, 0, 4);
+    ps3native_present_frame();
+    CHECK(((pixel_at(16, 32) >> 8) & 0xFFu) > 200,
+          "alpha-discarded draw stamped depth: %08X",
+          pixel_at(16, 32));
+    st.depth_test_enable = 0; st.alpha_test_enable = 0;
 
     if (failures) {
         printf("guest_present harness: %d failure(s)\n", failures);

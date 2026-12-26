@@ -9,6 +9,7 @@ team signature. PS3Native itself never signs or handles Apple IDs.
 from __future__ import annotations
 
 import ctypes
+import hashlib
 import json
 import os
 import re
@@ -16,7 +17,8 @@ import shlex
 import shutil
 import subprocess
 import time
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import wait as _wait_futures
 _NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 import sys
 from pathlib import Path
@@ -62,7 +64,9 @@ def _run(argv: list[str], log, cancel_token=None) -> None:
     if cancel_token is not None:
         proc = cancel_token.run(argv)
     else:
-        proc = subprocess.run(argv, capture_output=True, text=True, creationflags=_NO_WINDOW)
+        proc = subprocess.run(argv, capture_output=True, text=True,
+                              encoding="utf-8", errors="replace",
+                              creationflags=_NO_WINDOW)
     if proc.returncode != 0:
         tail = (proc.stderr or proc.stdout or "").strip()[-4000:]
         raise RuntimeError(
@@ -104,6 +108,110 @@ def auto_jobs() -> int:
     return max(jobs, 1)
 
 
+def hash_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with Path(path).open("rb") as handle:
+        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+_HEADER_SUFFIXES = {".h", ".hh", ".hpp", ".hxx", ".inl", ".inc", ".def"}
+
+
+def headers_fingerprint(include_dirs) -> str:
+    """Content hash of every header reachable from include dirs.
+
+    A same-size header edit (struct layout!) previously kept cached
+    objects because only source size+mtime were keyed.  Extensionless
+    files count too (C++ stdlib stub headers: <algorithm>, <string>).
+    """
+    h = hashlib.sha256()
+    seen = set()
+    for base in include_dirs or []:
+        base = Path(base)
+        h.update(f"dir:{base}\0".encode())
+        if not base.is_dir():
+            h.update(b"missing\0")
+            continue
+        for path in sorted(base.rglob("*")):
+            if not path.is_file() or path.is_symlink():
+                continue
+            if path.suffix.lower() not in _HEADER_SUFFIXES and path.suffix:
+                continue
+            rel = path.relative_to(base).as_posix()
+            if (str(base), rel) in seen:
+                continue
+            seen.add((str(base), rel))
+            h.update(rel.encode() + b"\0")
+            h.update(hash_file(path).encode() + b"\0")
+    return h.hexdigest()
+
+
+_TOOLCHAIN_CACHE: dict = {}
+
+
+def toolchain_fingerprint(info: dict | None = None) -> str:
+    """clang/lld identity: path + --version + size/mtime.
+
+    Upgrading LLVM previously reused objects built by the old
+    compiler.  Version output is cached per process.
+    """
+    info = info or doctor()
+    key = (info.get("clang"), info.get("lld"))
+    if key in _TOOLCHAIN_CACHE:
+        return _TOOLCHAIN_CACHE[key]
+    h = hashlib.sha256()
+    for tool in key:
+        h.update(f"{tool}\0".encode())
+        if not tool:
+            continue
+        try:
+            st = Path(tool).stat()
+            h.update(f"{st.st_size}:{st.st_mtime_ns}\0".encode())
+        except OSError:
+            pass
+        try:
+            proc = subprocess.run(
+                [tool, "--version"], capture_output=True, text=True,
+                encoding="utf-8", errors="replace", timeout=15,
+                creationflags=_NO_WINDOW)
+            h.update((proc.stdout or proc.stderr or "").encode())
+        except Exception:
+            pass
+    _TOOLCHAIN_CACHE[key] = h.hexdigest()
+    return _TOOLCHAIN_CACHE[key]
+
+
+def compile_fingerprint(sources, include_dirs, source_flags,
+                        opt="-O1", min_ios="17.0", info=None) -> str:
+    """Everything that can change guest.dylib bytes.
+
+    Source *contents* (not size/mtime), headers, per-source defines,
+    include order, stub libraries, and toolchain identity.
+    """
+    h = hashlib.sha256()
+    h.update(f"opt={opt} ios={min_ios}\0".encode())
+    h.update(toolchain_fingerprint(info).encode() + b"\0")
+    inc = [APP_DIR / "stubs" / "include"] + [Path(d) for d in
+                                             (include_dirs or [])]
+    h.update(headers_fingerprint(inc).encode() + b"\0")
+    for stub in STUBS:
+        h.update(f"stub:{stub.name}:".encode())
+        h.update((hash_file(stub) if stub.is_file()
+                  else "missing").encode() + b"\0")
+    extra = {str(Path(k).resolve()): list(v)
+             for k, v in (source_flags or {}).items()}
+    for src in sources:
+        src = Path(src)
+        h.update(f"src:{src.resolve()}\0".encode())
+        h.update((hash_file(src) if src.is_file()
+                  else "missing").encode() + b"\0")
+        h.update(json.dumps(extra.get(str(src.resolve()), []))
+                 .encode() + b"\0")
+    return h.hexdigest()
+
+
 def compile_guest(sources: list[Path], out_dylib: Path,
                   min_ios: str = "17.0", jobs: int | None = None,
                   opt: str = "-O1",
@@ -113,9 +221,9 @@ def compile_guest(sources: list[Path], out_dylib: Path,
     """Compile sources in parallel (auto jobs, RAM-guarded) and link
     guest.dylib with ad-hoc signature area for external signers.
     Default -O1 for fast iteration; pass opt="-O2" for final builds.
-    Objects are cached: a source is skipped when its .o is newer than
-    the source and the compile stamp (opt/flags/source size+mtime)
-    matches, so resumes only rebuild what changed."""
+    Objects are cached by content: source/header/define/stub/
+    toolchain fingerprint in the compile stamp, so resumes only
+    rebuild what actually changed (same-size edits included)."""
     if cancel_token is not None:
         cancel_token.check()
     # Flag-injection guards: opt/min_ios/source_flags reach clang
@@ -169,120 +277,155 @@ def compile_guest(sources: list[Path], out_dylib: Path,
         raise RuntimeError(f"guest stub libraries missing: {missing_stubs}")
     # Lifted guest code uses no exceptions/RTTI (verified syntax-
     # check on real PPU/SPU chunks); -w silences warning spam.
+    # Lifted/runtime code type-puns guest memory (strict-aliasing
+    # UB), relies on signed wraparound, and guest FP must not be
+    # FMA-contracted: all three change semantics under -O1+.
     flags = ["-target", f"arm64-apple-ios{min_ios}", opt,
-             "-fno-exceptions", "-fno-rtti", "-w", *includes]
-    # NOTE: no header-mtime cache invalidation. Fresh zip extraction
-    # gives bundled headers new mtimes, which used to invalidate every
-    # cached object and force a full recompile. Source size+mtime in
-    # the stamp entries is the cache key.
+             "-fno-exceptions", "-fno-rtti", "-fno-strict-aliasing",
+             "-fwrapv", "-ffp-contract=off", "-w", *includes]
+    # Cache identity is content, not timestamps: source bytes,
+    # headers, defines, stubs and toolchain (compile_fingerprint).
+    # Fresh zip extraction changing mtimes no longer invalidates,
+    # and a same-size source/header edit no longer slips through.
+    extra = {str(Path(k).resolve()): list(v)
+             for k, v in (source_flags or {}).items()}
+    global_fp = compile_fingerprint(
+        [], include_dirs, {}, opt=opt, min_ios=min_ios, info=info)
     stamp_path = obj_dir / "compile-stamp.json"
     try:
         stamp = json.loads(stamp_path.read_text(encoding="utf-8"))
     except Exception:
         stamp = {}
     if not isinstance(stamp, dict) \
-            or not isinstance(stamp.get("entries"), dict) \
-            or not isinstance(stamp.get("flags"), list):
-        stamp = {"entries": {}, "flags": []}
-    core_flags = [f for f in flags if not f.startswith("-I")]
-    entries = stamp["entries"] if [f for f in stamp["flags"] if isinstance(f, str) and not f.startswith("-I")] == core_flags else {}
+            or not isinstance(stamp.get("entries"), dict):
+        stamp = {"entries": {}}
+    entries = stamp["entries"] if stamp.get("fingerprint") == global_fp \
+        else {}
+    entries = {k: v for k, v in entries.items() if isinstance(v, dict)}
 
-    # Per-source extra flags (runtime defines, SPU musttail): kept out
-    # of core_flags so adding runtime sources does not invalidate the
-    # cached lifted-guest objects; each stamp entry records its own.
-    extra = {str(Path(k).resolve()): list(v)
-             for k, v in (source_flags or {}).items()}
-    plan = []  # (index, src, obj, cached)
+    def write_stamp() -> None:
+        tmp = stamp_path.with_name(
+            f".compile-stamp.{os.getpid()}.tmp")
+        tmp.write_text(json.dumps(
+            {"version": 2, "fingerprint": global_fp, "flags": flags,
+             "entries": entries}, indent=2), encoding="utf-8")
+        tmp.replace(stamp_path)
+
+    plan = []  # (index, src, obj, cached, src_sha)
     for index, src in enumerate(sources):
         obj = obj_dir / f"{index:04d}-{src.stem}.o"
-        st = src.stat()
+        src_sha = hash_file(src)
         entry = entries.get(obj.name, {})
-        # Cache identity is the source itself (resolved path +
-        # size + mtime_ns), not just index/stem: swapping in a
-        # different same-stem source of the same size/mtime used
-        # to reuse the wrong object.
-        cached = (obj.is_file() and obj.stat().st_size > 0
-                  and entry.get("obj_size") == obj.stat().st_size
-                  and entry.get("src") == str(Path(src))
-                  and entry.get("size") == st.st_size
-                  and entry.get("mtime_ns") == st.st_mtime_ns
-                  and entry.get("extra", []) == extra.get(str(Path(src)), []))
-        plan.append((index, Path(src), obj, cached))
+        cached = (obj.is_file() and not obj.is_symlink()
+                  and obj.stat().st_size > 0
+                  and entry.get("src") == str(src)
+                  and entry.get("src_sha256") == src_sha
+                  and entry.get("extra", []) == extra.get(str(src), [])
+                  and entry.get("obj_sha256") == hash_file(obj))
+        plan.append((index, src, obj, cached, src_sha))
+    # Prune stamp entries for objects no longer in the plan.
+    entries = {obj.name: entries[obj.name]
+               for _i, _s, obj, cached, _h in plan
+               if cached and obj.name in entries}
     todo = [item for item in plan if not item[3]]
     skipped = len(plan) - len(todo)
     log(f"[compile] {len(sources)} source(s), {opt}, {jobs} parallel job(s)"
         + (f", {skipped} cached object(s) skipped" if skipped else ""))
-    objects = [obj for _, _, obj, _ in plan]
+    objects = [obj for _, _, obj, _, _ in plan]
     if todo:
         started = time.monotonic()
-        done_count = skipped
+        # Internal token: first compile failure kills the other
+        # in-flight clangs (fail-fast) instead of letting every
+        # queued chunk run to completion before reporting.
+        internal = CancelToken()
 
         def build_one(item):
-            index, src, obj, _ = item
+            index, src, obj, _, _sha = item
             if cancel_token is not None:
                 cancel_token.check()
+            internal.check()
             log(f"[compile] \u25b6 {index + 1}/{len(sources)} {src.name} \u2026")
+            tmp_obj = obj.with_name(f".{obj.name}.{os.getpid()}.tmp")
             argv = [info["clang"], *flags, *extra.get(str(src), []),
-                    "-c", str(src), "-o", str(obj)]
-            if cancel_token is not None:
-                proc = cancel_token.run(argv)  # raises BuildCancelled
-            else:
-                proc = subprocess.run(argv, capture_output=True, text=True,
-                                      creationflags=_NO_WINDOW)
-            if proc.returncode != 0:
-                tail = (proc.stderr or proc.stdout or "").strip()[-4000:]
-                raise RuntimeError(
-                    f"compile failed ({proc.returncode}): {src.name}\n{tail}")
+                    "-c", str(src), "-o", str(tmp_obj)]
+            try:
+                proc = internal.run(argv)
+                if proc.returncode != 0:
+                    tail = (proc.stderr or proc.stdout or "").strip()[-4000:]
+                    raise RuntimeError(
+                        f"compile failed ({proc.returncode}): "
+                        f"{src.name}\n{tail}")
+                tmp_obj.replace(obj)
+            except BaseException:
+                tmp_obj.unlink(missing_ok=True)
+                raise
             return item
 
+        pool = ThreadPoolExecutor(max_workers=min(jobs, len(todo)))
+        futures = {pool.submit(build_one, item): item for item in todo}
+        pending = set(futures)
         try:
-            with ThreadPoolExecutor(
-                    max_workers=min(jobs, len(todo))) as pool:
-                futures = {pool.submit(build_one, item): item
-                           for item in todo}
-                try:
-                    for fut in as_completed(futures):
-                        index, src, obj, _ = fut.result()
-                        done_count += 1
-                        st = src.stat()
-                        # Entries mutated only on this thread, so
-                        # the stamp write below never races a worker.
+            while pending:
+                if cancel_token is not None and cancel_token.cancelled:
+                    internal.cancel()
+                    raise BuildCancelled("build cancelled by user")
+                done, pending = _wait_futures(pending, timeout=0.2)
+                for fut in done:
+                    index, src, obj, _, src_sha = fut.result()
+                    entries[obj.name] = {
+                        "src": str(src), "src_sha256": src_sha,
+                        "obj_sha256": hash_file(obj),
+                        "extra": extra.get(str(src), [])}
+                    log(f"[compile] \u2713 {index + 1}/"
+                        f"{len(sources)} {src.name} "
+                        f"({time.monotonic() - started:.0f}s)")
+        except BaseException:
+            internal.cancel()  # kill in-flight, not just pending
+            for fut in futures:
+                fut.cancel()
+            # Record any chunk that did finish before the failure.
+            for fut, item in futures.items():
+                if fut.done() and not fut.cancelled() \
+                        and fut.exception() is None:
+                    _i, src, obj, _c, src_sha = item
+                    if obj.is_file():
                         entries[obj.name] = {
-                            "src": str(src), "size": st.st_size,
-                            "mtime_ns": st.st_mtime_ns,
-                            "obj_size": obj.stat().st_size,
+                            "src": str(src), "src_sha256": src_sha,
+                            "obj_sha256": hash_file(obj),
                             "extra": extra.get(str(src), [])}
-                        log(f"[compile] \u2713 {index + 1}/"
-                            f"{len(sources)} {src.name} "
-                            f"({time.monotonic() - started:.0f}s)")
-                except BaseException:
-                    for fut in futures:
-                        fut.cancel()  # pending never start
-                    raise
+            raise
         finally:
-            # Persist completed chunks even on cancel/failure so a
-            # resume skips them; atomic replace so a crash mid-write
-            # cannot corrupt the cache index.
-            stamp_tmp = stamp_path.with_suffix(".tmp")
-            stamp_tmp.write_text(json.dumps(
-                {"flags": flags, "entries": entries}, indent=2),
-                encoding="utf-8")
-            stamp_tmp.replace(stamp_path)
+            pool.shutdown(wait=True, cancel_futures=True)
+            # Persist completed chunks even on cancel/failure.
+            try:
+                write_stamp()
+            except OSError:
+                pass  # cache is an optimisation; never mask the error
+    else:
+        try:
+            write_stamp()
+        except OSError:
+            pass
     lld = info["lld"]
     argv = ([] if "ld64" in Path(lld).name else ["-flavor", "darwin"])
+    tmp_out = out_dylib.with_name(f".{out_dylib.name}.{os.getpid()}.tmp")
     argv = [lld, *argv, "-dylib", "-arch", "arm64",
             "-platform_version", "ios", min_ios, min_ios,
             "-adhoc_codesign", "-undefined", "dynamic_lookup",
             "-install_name", "@rpath/guest.dylib",
-            "-o", str(out_dylib),
+            "-o", str(tmp_out),
             *[str(o) for o in objects],
             *[str(s) for s in STUBS]]
     if cancel_token is not None:
         cancel_token.check()
-    _run(argv, log, cancel_token=cancel_token)
+    try:
+        _run(argv, log, cancel_token=cancel_token)
+        tmp_out.replace(out_dylib)
+    except BaseException:
+        tmp_out.unlink(missing_ok=True)
+        raise
     log(f"guest.dylib: {out_dylib} ({out_dylib.stat().st_size} bytes)")
     return out_dylib
-
 
 if __name__ == "__main__":
     demo = APP_DIR / "demo" / "guest_demo.c"

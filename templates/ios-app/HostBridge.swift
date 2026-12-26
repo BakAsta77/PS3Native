@@ -93,17 +93,25 @@ final class HostBridge: ObservableObject {
         // inside the declared struct: a mismatched guest build must
         // fail attach, not write pad/audio state out of bounds.
         let structSize = UInt64(u32(Off.structSize))
-        let padEnd = UInt64(u32(Off.padOffset)) + UInt64(Off.padStride)
-        let ringEnd = UInt64(u32(Off.ringOffset))
+        let padStart = UInt64(u32(Off.padOffset))
+        let padEnd = padStart + UInt64(Off.padStride) * 4
+        let ringStart = UInt64(u32(Off.ringOffset))
+        let ringEnd = ringStart
             + UInt64(u32(Off.ringCapacity)) * 8  // stereo float32
         guard u32(Off.magic) == Self.magic,
               u32(Off.version) == Self.version,
               structSize > UInt64(Off.ringOffset) + 4,
+              structSize <= 64 * 1024 * 1024,
               u32(Off.ringCapacity) > 0,
               u32(Off.ringCapacity) <= 1_048_576,
               u32(Off.ringCapacity) & (u32(Off.ringCapacity) - 1) == 0,
               u32(Off.padOffset) % 4 == 0,
               u32(Off.ringOffset) % 4 == 0,
+              // Regions must not overlap the fixed header (80
+              // bytes) or each other: a shifted layout would have
+              // pad writes corrupting audio counters and vice versa.
+              padStart >= 80, ringStart >= 80,
+              padEnd <= ringStart || ringEnd <= padStart,
               padEnd <= structSize,
               ringEnd <= structSize
         else {
@@ -151,6 +159,16 @@ final class HostBridge: ObservableObject {
         }
         stopAudio()
         base = nil
+        padOffset = 0
+        ringOffset = 0
+        ringCapacity = 0
+        lastRumbleSeq = 0
+        controllerName = nil
+        // No stale touch input into the next attach/session.
+        touchButtons = 0
+        touchLeftStick = (0, 0)
+        touchRightStick = (0, 0)
+        touchTriggers = (0, 0)
         attached = false
     }
 
@@ -167,8 +185,11 @@ final class HostBridge: ObservableObject {
         guard let base else { return }
         let gc = GCController.controllers().first?.vendorName
         controllerName = gc
-        let name = gc.map { "Touch + \($0)" } ?? "PS3Native Touch HUD"
-        let bytes = Array(name.utf8.prefix(63)) + [0]
+        var name = gc.map { "Touch + \($0)" } ?? "PS3Native Touch HUD"
+        // Truncate on a character boundary: prefix(63) on UTF-8
+        // bytes can split a scalar and hand cellPad invalid UTF-8.
+        while name.utf8.count > 63 { name.removeLast() }
+        let bytes = Array(name.utf8) + [0]
         bytes.withUnsafeBufferPointer { buf in
             base.advanced(by: padOffset + Off.padName)
                 .copyMemory(from: buf.baseAddress!, byteCount: bytes.count)
@@ -265,8 +286,19 @@ final class HostBridge: ObservableObject {
 
     private var engine: AVAudioEngine?
     private var sourceNode: AVAudioSourceNode?
-    private final class PullState { var flushSeen: UInt32 = 0 }
-    private var pullState = PullState()
+    /// Per-engine render state. The render block captures a raw
+    /// pointer into guest memory, so detach must be able to prove
+    /// no render is in flight (and none will start) before the
+    /// guest can be unloaded: render holds `lock` while touching
+    /// guest memory; stopAudio sets `stopped` under the same lock,
+    /// which waits out an in-flight render, and later renders see
+    /// `stopped` and emit silence without touching the guest.
+    private final class PullState {
+        var flushSeen: UInt32 = 0
+        var stopped = false
+        let lock = NSLock()
+    }
+    private var pullState: PullState?
 
     private func startAudio() {
         guard let base else { return }
@@ -313,16 +345,29 @@ final class HostBridge: ObservableObject {
             // Capture only values + the pull state box: the render
             // block runs on the audio thread and must not touch
             // SwiftUI/ObservableObject state or allocate.
-            let state = pullState
+            let state = PullState()
             state.flushSeen = load(Off.audioFlushSeq)
+            pullState = state
             let ringOff = ringOffset
             let capacity = ringCapacity
             let node = AVAudioSourceNode(format: format) {
                 _, _, frameCount, ablPtr -> OSStatus in
+                state.lock.lock()
+                defer { state.lock.unlock() }
                 let abl = UnsafeMutableAudioBufferListPointer(ablPtr)
+                if state.stopped {
+                    for buf in abl {
+                        if let data = buf.mData {
+                            memset(data, 0, Int(buf.mDataByteSize))
+                        }
+                    }
+                    return noErr
+                }
                 // Non-interleaved standard format: one buffer per
                 // channel. Bail to silence if layout surprises.
                 guard abl.count >= 2,
+                      abl[0].mDataByteSize >= frameCount * 4,
+                      abl[1].mDataByteSize >= frameCount * 4,
                       let leftData = abl[0].mData,
                       let rightData = abl[1].mData else {
                     for buf in abl {
@@ -350,6 +395,15 @@ final class HostBridge: ObservableObject {
                 let paused = field(Off.audioPaused) != 0
                 var read = field(Off.audioRead)
                 let write = field(Off.audioWrite)
+                // Backlog beyond capacity means the ring already
+                // wrapped over unread samples; skip to the newest
+                // capacity instead of playing overwritten garbage
+                // (and never let available exceed the ring).
+                if write &- read > capacity {
+                    read = write &- capacity
+                    base.storeBytes(of: read, toByteOffset: Off.audioRead,
+                                    as: UInt32.self)
+                }
                 let available = open && !paused
                     ? min(UInt32(frames), write &- read) : 0
                 let ring = base.advanced(by: ringOff)
@@ -357,8 +411,11 @@ final class HostBridge: ObservableObject {
                 for i in 0..<frames {
                     if UInt32(i) < available {
                         let at = Int((read &+ UInt32(i)) & (capacity - 1))
-                        outL[i] = ring[at * 2]
-                        outR[i] = ring[at * 2 + 1]
+                        // Guest samples are untrusted: NaN/Inf or
+                        // huge values must not reach the DAC/mixer.
+                        let l = ring[at * 2], r = ring[at * 2 + 1]
+                        outL[i] = l.isFinite ? max(-1, min(1, l)) : 0
+                        outR[i] = r.isFinite ? max(-1, min(1, r)) : 0
                     } else {
                         outL[i] = 0
                         outR[i] = 0
@@ -381,9 +438,11 @@ final class HostBridge: ObservableObject {
             engine.attach(node)
             engine.connect(node, to: engine.mainMixerNode, format: format)
             engine.prepare()
-            try engine.start()
+            // Publish before start so the catch path's stopAudio
+            // stops THIS engine, not a stale/nil one.
             self.engine = engine
             sourceNode = node
+            try engine.start()
             audioRunning = true
             store(Off.audioReady, 1)
             log?("host bridge audio: 48 kHz stereo -> hardware "
@@ -400,6 +459,12 @@ final class HostBridge: ObservableObject {
     }
 
     private func stopAudio() {
+        if let state = pullState {
+            state.lock.lock()   // waits out an in-flight render
+            state.stopped = true
+            state.lock.unlock()
+            pullState = nil
+        }
         engine?.stop()
         if let engine, let sourceNode {
             engine.detach(sourceNode)
@@ -448,9 +513,14 @@ final class HostBridge: ObservableObject {
                     "dev_hdd0/game",
                     "dev_hdd1",
                     "savedata"] {
-            try? fm.createDirectory(
-                at: root.appendingPathComponent(sub),
-                withIntermediateDirectories: true)
+            do {
+                try fm.createDirectory(
+                    at: root.appendingPathComponent(sub),
+                    withIntermediateDirectories: true)
+            } catch {
+                log?("save data: could not create \(sub): "
+                     + "\(error.localizedDescription)")
+            }
         }
         setenv("PS3_GAMEDATA_ROOT", root.path, 1)
         setenv("PS3_HDD0_ROOT",
@@ -458,7 +528,14 @@ final class HostBridge: ObservableObject {
         setenv("PS3_HDD1_ROOT",
                root.appendingPathComponent("dev_hdd1").path, 1)
         setenv("PS3_VFS_ROOT", root.path, 1)
-        log?("save data: \(root.path)/dev_hdd0/home/00000001/savedata")
+        let saveDir = root.appendingPathComponent(
+            "dev_hdd0/home/00000001/savedata")
+        if fm.fileExists(atPath: saveDir.path) {
+            log?("save data: \(saveDir.path)")
+        } else {
+            log?("save data: WARNING \(saveDir.path) missing; "
+                 + "saves will fail")
+        }
         return root
     }
 }
@@ -682,6 +759,14 @@ private struct HUDButton: View {
                         onPress(false)
                     }
             )
+            .onDisappear {
+                // Gesture cancellation / HUD removal must not leave
+                // a stuck button in the bridge.
+                if pressed {
+                    pressed = false
+                    onPress(false)
+                }
+            }
             .accessibilityLabel("\(label) button")
     }
 }
@@ -743,6 +828,13 @@ private struct JoystickView: View {
                     onChange(0, 0)
                 }
         )
+        .onDisappear {
+            if active {
+                active = false
+                knob = .zero
+                onChange(0, 0)
+            }
+        }
         .accessibilityLabel("\(label) joystick")
     }
 }

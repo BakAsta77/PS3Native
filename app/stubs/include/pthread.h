@@ -35,8 +35,15 @@ typedef struct { long __sig; char __opaque[8]; } pthread_rwlockattr_t;
 #define PTHREAD_MUTEX_ERRORCHECK 1
 #define PTHREAD_MUTEX_RECURSIVE 2
 #define PTHREAD_MUTEX_DEFAULT PTHREAD_MUTEX_NORMAL
-#define PTHREAD_PROCESS_PRIVATE 1
-#define PTHREAD_PROCESS_SHARED 2
+/* Darwin paired values (1/2, like CREATE_JOINABLE/DETACHED);
+ * these were swapped, so setpshared(PRIVATE) asked the kernel for
+ * process-shared mutexes. */
+#define PTHREAD_PROCESS_SHARED 1
+#define PTHREAD_PROCESS_PRIVATE 2
+#define PTHREAD_INHERIT_SCHED 1
+#define PTHREAD_EXPLICIT_SCHED 2
+#define PTHREAD_SCOPE_SYSTEM 1
+#define PTHREAD_SCOPE_PROCESS 2
 #define PTHREAD_CANCEL_ENABLE 0x01
 #define PTHREAD_CANCEL_DISABLE 0x00
 #define PTHREAD_CANCEL_DEFERRED 0x02
@@ -45,6 +52,11 @@ typedef struct { long __sig; char __opaque[8]; } pthread_rwlockattr_t;
 #define PTHREAD_STACK_MIN 16384
 #define PTHREAD_DESTRUCTOR_ITERATIONS 4
 #define PTHREAD_KEYS_MAX 512
+_Static_assert(sizeof(pthread_mutex_t) == 64, "mutex size");
+_Static_assert(sizeof(pthread_cond_t) == 48, "cond size");
+_Static_assert(sizeof(pthread_rwlock_t) == 200, "rwlock size");
+_Static_assert(sizeof(pthread_attr_t) == 64, "attr size");
+_Static_assert(sizeof(pthread_once_t) == 16, "once size");
 int pthread_create(pthread_t *, const pthread_attr_t *, void *(*)(void *), void *);
 int pthread_join(pthread_t, void **);
 int pthread_detach(pthread_t);
@@ -74,6 +86,9 @@ int pthread_attr_getstack(const pthread_attr_t *, void **, size_t *);
 int pthread_attr_setguardsize(pthread_attr_t *, size_t);
 int pthread_attr_getguardsize(const pthread_attr_t *, size_t *);
 int pthread_attr_setinheritsched(pthread_attr_t *, int);
+int pthread_attr_getinheritsched(const pthread_attr_t *, int *);
+int pthread_attr_setscope(pthread_attr_t *, int);
+int pthread_attr_getscope(const pthread_attr_t *, int *);
 int pthread_attr_setschedpolicy(pthread_attr_t *, int);
 int pthread_attr_getschedpolicy(const pthread_attr_t *, int *);
 int pthread_attr_setschedparam(pthread_attr_t *, const struct sched_param *);
@@ -90,6 +105,7 @@ int pthread_mutexattr_destroy(pthread_mutexattr_t *);
 int pthread_mutexattr_settype(pthread_mutexattr_t *, int);
 int pthread_mutexattr_gettype(const pthread_mutexattr_t *, int *);
 int pthread_mutexattr_setpshared(pthread_mutexattr_t *, int);
+int pthread_mutexattr_getpshared(const pthread_mutexattr_t *, int *);
 int pthread_cond_init(pthread_cond_t *, const pthread_condattr_t *);
 int pthread_cond_destroy(pthread_cond_t *);
 int pthread_cond_wait(pthread_cond_t *, pthread_mutex_t *);
@@ -99,6 +115,7 @@ int pthread_cond_broadcast(pthread_cond_t *);
 int pthread_condattr_init(pthread_condattr_t *);
 int pthread_condattr_destroy(pthread_condattr_t *);
 int pthread_condattr_setpshared(pthread_condattr_t *, int);
+int pthread_condattr_getpshared(const pthread_condattr_t *, int *);
 int pthread_rwlock_init(pthread_rwlock_t *, const pthread_rwlockattr_t *);
 int pthread_rwlock_destroy(pthread_rwlock_t *);
 int pthread_rwlock_rdlock(pthread_rwlock_t *);
@@ -108,6 +125,8 @@ int pthread_rwlock_trywrlock(pthread_rwlock_t *);
 int pthread_rwlock_unlock(pthread_rwlock_t *);
 int pthread_rwlockattr_init(pthread_rwlockattr_t *);
 int pthread_rwlockattr_destroy(pthread_rwlockattr_t *);
+int pthread_rwlockattr_setpshared(pthread_rwlockattr_t *, int);
+int pthread_rwlockattr_getpshared(const pthread_rwlockattr_t *, int *);
 /* Darwin extensions (note: pthread_setname_np takes ONE argument here,
  * unlike Linux's two). */
 int pthread_setname_np(const char *);
