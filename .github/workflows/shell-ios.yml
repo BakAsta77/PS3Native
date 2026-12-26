@@ -13,7 +13,7 @@ on:
 jobs:
   shell:
     name: Shell IPA (unsigned)
-    runs-on: macos-14
+    runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
       - name: Show toolchain
