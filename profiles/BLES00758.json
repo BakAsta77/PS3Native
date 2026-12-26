@@ -1,0 +1,18 @@
+{
+  "schemaVersion": 1,
+  "titleId": "BLES00758",
+  "region": "Europe",
+  "appVersion": "01.00",
+  "format": "disc",
+  "executables": [
+    {
+      "path": "PS3_GAME/USRDIR/EBOOT.BIN",
+      "sha256": "9c3e5a1ec3ccb80d2bf8e9c0a5b22ab65f36f306209a2ac6b6ecb6e906dba1f4"
+    }
+  ],
+  "engine": {
+    "abi": 1,
+    "ps3recompCommit": "e85647a33ce5f9391788f0e3f52ab395a7fe6a89"
+  },
+  "status": "research"
+}
