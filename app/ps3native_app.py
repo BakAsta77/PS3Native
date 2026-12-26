@@ -719,6 +719,14 @@ def gui() -> int:
     except Exception:
         pass
     root.title("PS3Native — PS3 games, native on iPhone")
+    try:
+        _icon = tk.PhotoImage(
+            file=os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                              "icon.png"))
+        root.iconphoto(True, _icon)
+        root._ps3native_icon = _icon  # keep reference alive
+    except Exception:
+        pass
     root.geometry(os.environ.get("PS3NATIVE_GEOMETRY", "1280x800"))
     root.minsize(1040, 650)
     root.configure(bg="#0a0a10")
