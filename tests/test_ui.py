@@ -1,0 +1,107 @@
+"""Stage-parsing tests for the GUI redesign. Pure functions only:
+importing ps3native_app must not create a Tk window (gui() is only
+called from run_cli with no CLI args), so no display is needed."""
+import sys
+import unittest
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).parent.parent / "app"))
+import ps3native_app as app
+
+
+class ParseStageTests(unittest.TestCase):
+    def test_stage_prefixes(self):
+        for stage in app.STAGES:
+            self.assertEqual(app.parse_stage(f"[{stage}] doing things"),
+                             stage)
+
+    def test_non_stage_lines(self):
+        self.assertIsNone(app.parse_stage("Welcome."))
+        self.assertIsNone(app.parse_stage("[unknown] hi"))
+        self.assertIsNone(app.parse_stage("$ clang -c x.c"))
+
+
+class ClassifyTests(unittest.TestCase):
+    def test_classes(self):
+        self.assertEqual(app.classify_line("BLOCKED: no decryptor"),
+                         "blocked")
+        self.assertEqual(app.classify_line("ERROR: boom"), "error")
+        self.assertEqual(app.classify_line("Build complete: BLES00758"),
+                         "success")
+        self.assertEqual(app.classify_line("[package] done: out"),
+                         "success")
+        self.assertEqual(app.classify_line("$ clang -c x.c"), "command")
+        self.assertEqual(app.classify_line("[lift] lifting…"), "stage")
+        self.assertEqual(app.classify_line("plain text"), "info")
+
+
+class TrackerTests(unittest.TestCase):
+    def test_happy_path(self):
+        t = app.StageTracker()
+        t.feed("[inspect] game.iso")
+        self.assertEqual(t.states["inspect"], "active")
+        t.feed("[inspect] BLES00758, 8262 files in ISO")
+        t.feed("[extract] extracting ISO…")
+        self.assertEqual(t.states["inspect"], "done")
+        self.assertEqual(t.states["extract"], "active")
+        t.feed("[extract] 8262 files, 3.23 GiB")
+        self.assertEqual(t.states["extract"], "done")
+        t.feed("[verify] profile executable hash(es) match")
+        self.assertEqual(t.states["verify"], "done")
+        t.feed("[decrypt] running self.mjs via node…")
+        self.assertEqual(t.states["decrypt"], "active")
+        t.feed("[decrypt] EBOOT.elf ready")
+        t.feed("[lift] lifting PPU/SPU (this takes a while)…")
+        self.assertEqual(t.states["lift"], "active")
+        t.feed("[lift] 23 guest source file(s)")
+        t.feed("[compile] 23 source(s), serial (low memory)…")
+        self.assertEqual(t.states["compile"], "active")
+        t.feed("[package] done: output/BLES00758")
+        self.assertTrue(all(s == "done" for s in t.states.values()))
+
+    def test_resume_skips_mark_done(self):
+        t = app.StageTracker()
+        t.feed("[extract] already done, skipping")
+        self.assertEqual(t.states["inspect"], "done")
+        self.assertEqual(t.states["extract"], "done")
+        t.feed("[compile] guest.dylib up to date, skipping")
+        self.assertEqual(t.states["lift"], "done")
+        self.assertEqual(t.states["compile"], "done")
+        self.assertEqual(t.states["package"], "pending")
+
+    def test_blocked_marks_current_stage(self):
+        t = app.StageTracker()
+        t.feed("[inspect] game.iso")
+        t.feed("[extract] extracting ISO…")
+        t.feed("[extract] 8262 files, 3.23 GiB")
+        t.feed("[verify] profile executable hash(es) match")
+        t.feed("BLOCKED: EBOOT.BIN is an encrypted SELF…")
+        self.assertEqual(t.states["verify"], "done")
+        # decrypt never logged; blocker blames first unfinished stage
+        # only when nothing is current -- here verify was last current.
+        self.assertIn("blocked", t.states.values())
+
+    def test_error_marks_active_stage(self):
+        t = app.StageTracker()
+        t.feed("[lift] lifting PPU/SPU…")
+        t.feed("ERROR: lifter died")
+        self.assertEqual(t.states["lift"], "blocked")
+        self.assertEqual(t.states["inspect"], "done")
+
+    def test_reset(self):
+        t = app.StageTracker()
+        t.feed("[compile] 23 source(s), serial (low memory)…")
+        t.reset()
+        self.assertTrue(all(s == "pending" for s in t.states.values()))
+
+
+class ToolStatusTests(unittest.TestCase):
+    def test_shape(self):
+        rows = app.tool_status()
+        self.assertEqual([r[0] for r in rows],
+                         ["Python", "clang", "lld", "Node"])
+        self.assertTrue(rows[0][1])  # python always present
+
+
+if __name__ == "__main__":
+    unittest.main()
