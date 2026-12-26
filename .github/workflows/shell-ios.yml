@@ -1,0 +1,58 @@
+name: PS3Native Shell iOS
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - "templates/**"
+      - "CMakeLists.txt"
+      - "src/**"
+      - "include/**"
+      - ".github/workflows/shell-ios.yml"
+
+jobs:
+  shell:
+    name: Shell IPA (unsigned)
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+      - name: Show toolchain
+        run: |
+          xcodebuild -version
+          cmake --version
+          xcrun --sdk iphoneos --show-sdk-version
+      - name: Configure iOS arm64 (no signing)
+        run: >
+          cmake -S . -B build-ios -G Xcode
+          -DCMAKE_SYSTEM_NAME=iOS
+          -DCMAKE_OSX_SYSROOT=iphoneos
+          -DCMAKE_OSX_ARCHITECTURES=arm64
+          -DCMAKE_OSX_DEPLOYMENT_TARGET=17.0
+          -DCMAKE_XCODE_ATTRIBUTE_CODE_SIGNING_ALLOWED=NO
+          -DCMAKE_XCODE_ATTRIBUTE_CODE_SIGNING_REQUIRED=NO
+      - name: Build shell
+        run: >
+          cmake --build build-ios --config Release
+          --target PS3Native --parallel
+          -- CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO
+      - name: Package unsigned IPA
+        run: |
+          set -euo pipefail
+          APP=$(find build-ios -name "PS3Native.app" -type d | head -1)
+          test -n "$APP"
+          echo "App bundle: $APP"
+          file "$APP/PS3Native"
+          /usr/libexec/PlistBuddy -c "Print :CFBundleIdentifier" "$APP/Info.plist"
+          /usr/libexec/PlistBuddy -c "Print :MinimumOSVersion" "$APP/Info.plist" || true
+          rm -rf Payload PS3Native-shell.ipa
+          mkdir Payload
+          cp -R "$APP" Payload/
+          zip -qry PS3Native-shell.ipa Payload
+          ls -lh PS3Native-shell.ipa
+          unzip -l PS3Native-shell.ipa | head -30
+      - name: Upload shell IPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: PS3Native-shell-ipa
+          path: PS3Native-shell.ipa
+          if-no-files-found: error
