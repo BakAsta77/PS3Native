@@ -171,6 +171,71 @@ def command_inspect_iso(args: argparse.Namespace) -> int:
     return 0 if result['readyForProfileHashing'] else 1
 
 
+def _iso_files(handle):
+    handle.seek(16 * 2048)
+    pvd = handle.read(2048)
+    if len(pvd) < 2048 or pvd[1:6] != b'CD001':
+        raise ValueError('not an ISO9660 image with a primary volume descriptor')
+    root = pvd[156:190]
+    files = {}
+    def walk(extent, size, prefix=''):
+        for name, child_extent, child_size, is_dir in _iso_directory_records(handle, extent, size):
+            child_path = f'{prefix}{name}'
+            if is_dir:
+                walk(child_extent, child_size, child_path + '/')
+            else:
+                files[child_path] = {'extent': child_extent, 'size': child_size}
+    walk(struct.unpack_from('<I', root, 2)[0], struct.unpack_from('<I', root, 10)[0])
+    return files
+
+
+def extract_iso(path: Path, out_dir: Path) -> dict:
+    """Extract a decrypted ISO9660 PS3 disc below out_dir, refusing escapes."""
+    out_dir.mkdir(parents=True, exist_ok=True)
+    root = out_dir.resolve()
+    extracted = skipped = total_bytes = 0
+    executables = []
+    with path.open('rb') as handle:
+        files = _iso_files(handle)
+        for rel, entry in sorted(files.items()):
+            parts = Path(rel).parts
+            if not parts or any(part in ('', '.', '..') for part in parts):
+                raise ValueError(f'unsafe ISO path: {rel!r}')
+            dest = root.joinpath(*parts)
+            if root not in dest.resolve().parents and dest.resolve() != root:
+                raise ValueError(f'ISO path escapes output: {rel!r}')
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            if dest.is_file() and dest.stat().st_size == entry['size']:
+                skipped += 1
+            else:
+                handle.seek(entry['extent'] * 2048)
+                remaining = entry['size']
+                with dest.open('wb') as out:
+                    while remaining:
+                        chunk = handle.read(min(1024 * 1024, remaining))
+                        if not chunk:
+                            raise ValueError(f'truncated ISO file: {rel}')
+                        out.write(chunk)
+                        remaining -= len(chunk)
+                extracted += 1
+            total_bytes += entry['size']
+            if Path(rel).suffix.upper() in ('.BIN', '.SELF', '.SPRX', '.PRX', '.ELF'):
+                executables.append({'path': rel, 'size': entry['size'], 'sha256': sha256_file(dest)})
+    return {'iso': str(path), 'outDir': str(out_dir), 'fileCount': len(files),
+            'extracted': extracted, 'skippedSameSize': skipped,
+            'totalBytes': total_bytes, 'executables': executables}
+
+
+def command_extract_iso(args: argparse.Namespace) -> int:
+    try:
+        result = extract_iso(Path(args.iso), Path(args.out))
+    except (OSError, ValueError) as exc:
+        print(f'ISO extraction failed: {exc}')
+        return 1
+    print(json.dumps(result, indent=2))
+    return 0
+
+
 def command_doctor(_args: argparse.Namespace) -> int:
     system = platform.system()
     tools = {
@@ -279,6 +344,10 @@ def main(argv: list[str] | None = None) -> int:
     iso_parser = subparsers.add_parser("inspect-iso", help="verify a decrypted PS3 ISO")
     iso_parser.add_argument("--iso", required=True)
 
+    extract_parser = subparsers.add_parser("extract-iso", help="extract a decrypted PS3 ISO")
+    extract_parser.add_argument("--iso", required=True)
+    extract_parser.add_argument("--out", required=True)
+
     args = parser.parse_args(argv)
     if args.command == "doctor":
         return command_doctor(args)
@@ -288,6 +357,8 @@ def main(argv: list[str] | None = None) -> int:
         return command_plan(args)
     if args.command == "inspect-iso":
         return command_inspect_iso(args)
+    if args.command == "extract-iso":
+        return command_extract_iso(args)
     return 2
 
 

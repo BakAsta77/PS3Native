@@ -114,3 +114,36 @@ class IsoInspectionTests(unittest.TestCase):
                 data["files"]["PS3_GAME/USRDIR/EBOOT.BIN"]["sha256"],
                 hashlib.sha256(b"EBOOT!").hexdigest(),
             )
+
+
+class IsoExtractionTests(unittest.TestCase):
+    def test_extract_iso_writes_files_and_inventories_executables(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            iso = tmp_path / "game.iso"
+            image = bytearray(30 * 2048)
+            pvd = bytearray(2048)
+            pvd[0] = 1
+            pvd[1:6] = b"CD001"
+            pvd[156:190] = _record(b"\x00", 20, 2048, True).ljust(34, b"\x00")
+            image[16 * 2048:17 * 2048] = pvd
+            image[20 * 2048:20 * 2048 + 40] = _record(b"PS3_GAME", 21, 2048, True)
+            records = b"".join([
+                _record(b"PARAM.SFO;1", 24, 9, False),
+                _record(b"USRDIR", 22, 2048, True),
+            ])
+            image[21 * 2048:21 * 2048 + len(records)] = records
+            image[22 * 2048:22 * 2048 + 44] = _record(b"EBOOT.BIN;1", 25, 6, False)
+            image[24 * 2048:24 * 2048 + 9] = b"BLES00758"
+            image[25 * 2048:25 * 2048 + 6] = b"EBOOT!"
+            iso.write_bytes(image)
+            out = tmp_path / "extracted"
+            result = subprocess.run(
+                [sys.executable, str(BUILDER), "extract-iso", "--iso", str(iso), "--out", str(out)],
+                check=False, capture_output=True, text=True,
+            )
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertEqual((out / "PS3_GAME/USRDIR/EBOOT.BIN").read_bytes(), b"EBOOT!")
+            data = json.loads(result.stdout)
+            self.assertEqual(data["fileCount"], 2)
+            self.assertEqual(data["executables"][0]["path"], "PS3_GAME/USRDIR/EBOOT.BIN")
