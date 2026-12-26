@@ -711,7 +711,7 @@ def gui() -> int:
                 images[key] = img
             canvas.create_image(X(800), Y(dy), image=img,
                                 anchor="center", tags="tracker")
-            suffix = " — serial" if stage == "compile" and \
+            suffix = " — parallel" if stage == "compile" and \
                 st == "active" else ""
             text(832, dy, STAGE_LABELS[stage] + suffix,
                  F(16, "bold" if st in ("active", "blocked")

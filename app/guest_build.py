@@ -8,8 +8,13 @@ team signature. PS3Native itself never signs or handles Apple IDs.
 """
 from __future__ import annotations
 
+import ctypes
+import json
+import os
 import shutil
 import subprocess
+import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
 _NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 import sys
 from pathlib import Path
@@ -55,37 +60,131 @@ def _run(argv: list[str], log) -> None:
             f"command failed ({proc.returncode}): {argv[0]}\n{tail}")
 
 
+def _available_ram_gb() -> float | None:
+    """Available RAM in GiB, or None if undetectable."""
+    try:
+        if os.name == "nt":
+            class _MemStatus(ctypes.Structure):
+                _fields_ = [("dwLength", ctypes.c_ulong),
+                            ("dwMemoryLoad", ctypes.c_ulong),
+                            ("ullTotalPhys", ctypes.c_ulonglong),
+                            ("ullAvailPhys", ctypes.c_ulonglong),
+                            ("ullTotalPageFile", ctypes.c_ulonglong),
+                            ("ullAvailPageFile", ctypes.c_ulonglong),
+                            ("ullTotalVirtual", ctypes.c_ulonglong),
+                            ("ullAvailVirtual", ctypes.c_ulonglong),
+                            ("ullAvailExtendedVirtual", ctypes.c_ulonglong)]
+            status = _MemStatus(dwLength=ctypes.sizeof(_MemStatus))
+            if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(status)):
+                return status.ullAvailPhys / 2**30
+            return None
+        for line in Path("/proc/meminfo").read_text().splitlines():
+            if line.startswith("MemAvailable:"):
+                return int(line.split()[1]) / 2**20  # kB -> GiB
+    except Exception:
+        return None
+    return None
+
+
+def auto_jobs() -> int:
+    """Parallel clang jobs: cores-1 capped at 8, ~1.5 GiB RAM per job."""
+    jobs = min(max((os.cpu_count() or 2) - 1, 1), 8)
+    ram = _available_ram_gb()
+    if ram is not None:
+        jobs = min(jobs, max(int(ram // 1.5), 1))
+    return max(jobs, 1)
+
+
 def compile_guest(sources: list[Path], out_dylib: Path,
-                  min_ios: str = "17.0", jobs: int = 1,
+                  min_ios: str = "17.0", jobs: int | None = None,
+                  opt: str = "-O1",
                   include_dirs: list[Path] | None = None,
                   log=print) -> Path:
-    """Compile sources (serial: guest chunks are memory-heavy, parallel
-    clang OOM-killed on 6 GB) and link guest.dylib with ad-hoc signature
-    area for external signers. `jobs` is accepted for API stability;
-    values >1 are clamped to serial until chunk sizes shrink."""
+    """Compile sources in parallel (auto jobs, RAM-guarded) and link
+    guest.dylib with ad-hoc signature area for external signers.
+    Default -O1 for fast iteration; pass opt="-O2" for final builds.
+    Objects are cached: a source is skipped when its .o is newer than
+    the source and the compile stamp (opt/flags/source size+mtime)
+    matches, so resumes only rebuild what changed."""
     if not sources:
         raise ValueError("compile_guest: no sources given")
     missing = [str(s) for s in sources if not Path(s).is_file()]
     if missing:
         raise ValueError(f"compile_guest: missing source(s): {missing}")
-    if jobs != 1:
-        log(f"[compile] jobs={jobs} requested; staying serial (low memory)")
     info = doctor()
     if not info["ready"]:
         raise RuntimeError(info["hint"])
+    if jobs is None:
+        jobs = auto_jobs()
+    jobs = max(int(jobs), 1)
     out_dylib.parent.mkdir(parents=True, exist_ok=True)
     obj_dir = out_dylib.parent / "obj"
     obj_dir.mkdir(parents=True, exist_ok=True)
     includes = [f"-I{APP_DIR / 'stubs' / 'include'}"] + [f"-I{d}" for d in (include_dirs or [])]
-    objects: list[Path] = []
+    flags = ["-target", f"arm64-apple-ios{min_ios}", opt, *includes]
+    # Headers stamp: newest mtime across include dirs invalidates cache.
+    header_stamp = 0.0
+    for d in [APP_DIR / "stubs" / "include", *(include_dirs or [])]:
+        if Path(d).is_dir():
+            for h in Path(d).rglob("*"):
+                if h.is_file():
+                    header_stamp = max(header_stamp, h.stat().st_mtime)
+    stamp_path = obj_dir / "compile-stamp.json"
+    try:
+        stamp = json.loads(stamp_path.read_text(encoding="utf-8"))
+    except Exception:
+        stamp = {}
+    entries = stamp.get("entries", {}) if stamp.get("flags") == flags else {}
+
+    plan = []  # (index, src, obj, cached)
     for index, src in enumerate(sources):
-        # Index prefix: lifted chunks in different dirs can share a stem;
-        # stem-only names silently overwrote each other's objects.
         obj = obj_dir / f"{index:04d}-{src.stem}.o"
-        argv = [info["clang"], "-target", f"arm64-apple-ios{min_ios}",
-                "-O2", *includes, "-c", str(src), "-o", str(obj)]
-        _run(argv, log)
-        objects.append(obj)
+        st = src.stat()
+        entry = entries.get(obj.name, {})
+        cached = (obj.is_file() and obj.stat().st_size > 0
+                  and obj.stat().st_mtime >= st.st_mtime
+                  and obj.stat().st_mtime >= header_stamp
+                  and entry.get("size") == st.st_size
+                  and entry.get("mtime") == st.st_mtime)
+        plan.append((index, Path(src), obj, cached))
+    todo = [item for item in plan if not item[3]]
+    skipped = len(plan) - len(todo)
+    log(f"[compile] {len(sources)} source(s), {opt}, {jobs} parallel job(s)"
+        + (f", {skipped} cached object(s) skipped" if skipped else ""))
+    objects = [obj for _, _, obj, _ in plan]
+    if todo:
+        started = time.monotonic()
+        done_count = skipped
+
+        def build_one(item):
+            index, src, obj, _ = item
+            argv = [info["clang"], *flags, "-c", str(src), "-o", str(obj)]
+            proc = subprocess.run(argv, capture_output=True, text=True,
+                                  creationflags=_NO_WINDOW)
+            if proc.returncode != 0:
+                tail = (proc.stderr or proc.stdout or "").strip()[-4000:]
+                raise RuntimeError(
+                    f"compile failed ({proc.returncode}): {src.name}\n{tail}")
+            return item
+
+        with ThreadPoolExecutor(max_workers=min(jobs, len(todo))) as pool:
+            futures = {pool.submit(build_one, item): item for item in todo}
+            try:
+                for fut in as_completed(futures):
+                    index, src, obj, _ = fut.result()  # raises on first error
+                    done_count += 1
+                    st = src.stat()
+                    entries[obj.name] = {"size": st.st_size, "mtime": st.st_mtime}
+                    log(f"[compile] {done_count}/{len(sources)} {src.name} "
+                        f"({time.monotonic() - started:.0f}s)")
+            except BaseException:
+                for fut in futures:
+                    fut.cancel()  # pending chunks never start; running finish
+                raise
+            finally:
+                stamp_path.write_text(json.dumps(
+                    {"flags": flags, "entries": entries}, indent=2),
+                    encoding="utf-8")
     lld = info["lld"]
     argv = ([] if "ld64" in Path(lld).name else ["-flavor", "darwin"])
     argv = [lld, *argv, "-dylib", "-arch", "arm64",

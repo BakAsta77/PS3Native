@@ -2,7 +2,7 @@
 
 Stages (each logged via callback, resumable via a state file):
   inspect -> extract -> verify profile hash -> decrypt SELF (if needed)
-  -> lift (ps3recomp tools) -> compile guest serially -> package
+  -> lift (ps3recomp tools) -> compile guest (parallel) -> package
 
 Safety rules:
 - The user's dump/ISO is only ever read, never modified or deleted.
@@ -243,7 +243,7 @@ def build_game(iso: Path, profile_path: Path, work_dir: Path,
         state.mark("lift", {"sources": len(sources)})
         log(f"[lift] {len(sources)} guest source file(s)")
 
-    # --- compile guest (serial, low memory) ---------------------------
+    # --- compile guest (parallel, cached) ---------------------------
     output.mkdir(parents=True, exist_ok=True)
     guest = output / "guest.dylib"
     newest_src = max(s.stat().st_mtime for s in sources)
@@ -258,8 +258,8 @@ def build_game(iso: Path, profile_path: Path, work_dir: Path,
                                         tools_root / "runtime",
                                         tools_root / "include")
                             if d.is_dir()]
-        log(f"[compile] {len(sources)} source(s), serial (low memory)…")
-        guest_build.compile_guest(sources, guest, jobs=1,
+        log(f"[compile] {len(sources)} source(s), parallel -O1…")
+        guest_build.compile_guest(sources, guest,
                                   include_dirs=include_dirs, log=log)
         state.mark("compile", {"guestBytes": guest.stat().st_size})
 
