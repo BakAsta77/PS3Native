@@ -4,7 +4,7 @@
 
 **PS3 games → native iOS. No emulator, no JIT.**
 
-A desktop builder for Windows, Linux and macOS that recompiles a supported
+A desktop builder for Windows and Linux (macOS works too, never required) that recompiles a supported
 PS3 game ahead of time into a native ARM64 guest module for iPhone —
 then you sign and install it with your favourite external app.
 
@@ -53,7 +53,7 @@ iPhone shell app: cinematic launcher · Metal renderer ·
 touch HUD · GameController · saves · logs
 ```
 
-**No signing tool inside PS3Native — by design.** External apps already do
+**No Mac needed, no signing tool inside PS3Native — by design.** The iOS shell is prebuilt once via macOS CI; your Windows/Linux machine only builds the guest package. External apps already do
 that better. The builder never sees your Apple ID.
 
 ## Status
