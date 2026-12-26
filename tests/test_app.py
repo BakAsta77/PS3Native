@@ -59,7 +59,8 @@ class FastCompileTests(unittest.TestCase):
                 self.assertEqual(count.read_text().count("x"), 6)
                 self.assertLess(parallel_s, 0.28)  # serial would be 0.30+
                 self.assertTrue(any("6 parallel" in l for l in logs))
-                self.assertTrue(any("[compile] 6/6" in l for l in logs))
+                self.assertTrue(any("[compile] \u2713 6/6" in l for l in logs))
+                self.assertTrue(any("[compile] \u25b6 1/6 chunk_0.cpp" in l for l in logs))
                 # second run: all cached, zero compiler invocations
                 logs.clear()
                 guest_build.compile_guest(srcs, Path(tmp) / "guest.dylib",

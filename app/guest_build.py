@@ -20,6 +20,10 @@ import sys
 from pathlib import Path
 
 APP_DIR = Path(__file__).resolve().parent
+import sys as _sys
+if str(APP_DIR) not in _sys.path:
+    _sys.path.insert(0, str(APP_DIR))
+from cancel import BuildCancelled, CancelToken  # noqa: E402,F401
 STUBS = [APP_DIR / "stubs" / "libSystem.tbd", APP_DIR / "stubs" / "libc++.tbd"]
 
 
@@ -51,9 +55,12 @@ def doctor() -> dict:
     }
 
 
-def _run(argv: list[str], log) -> None:
+def _run(argv: list[str], log, cancel_token=None) -> None:
     log("$ " + " ".join(argv))
-    proc = subprocess.run(argv, capture_output=True, text=True, creationflags=_NO_WINDOW)
+    if cancel_token is not None:
+        proc = cancel_token.run(argv)
+    else:
+        proc = subprocess.run(argv, capture_output=True, text=True, creationflags=_NO_WINDOW)
     if proc.returncode != 0:
         tail = (proc.stderr or proc.stdout or "").strip()[-4000:]
         raise RuntimeError(
@@ -87,11 +94,11 @@ def _available_ram_gb() -> float | None:
 
 
 def auto_jobs() -> int:
-    """Parallel clang jobs: cores-1 capped at 8, ~1.5 GiB RAM per job."""
+    """Parallel clang jobs: cores-1 capped at 8, ~1.2 GiB RAM per job."""
     jobs = min(max((os.cpu_count() or 2) - 1, 1), 8)
     ram = _available_ram_gb()
     if ram is not None:
-        jobs = min(jobs, max(int(ram // 1.5), 1))
+        jobs = min(jobs, max(int(ram // 1.2), 1))
     return max(jobs, 1)
 
 
@@ -99,13 +106,15 @@ def compile_guest(sources: list[Path], out_dylib: Path,
                   min_ios: str = "17.0", jobs: int | None = None,
                   opt: str = "-O1",
                   include_dirs: list[Path] | None = None,
-                  log=print) -> Path:
+                  log=print, cancel_token=None) -> Path:
     """Compile sources in parallel (auto jobs, RAM-guarded) and link
     guest.dylib with ad-hoc signature area for external signers.
     Default -O1 for fast iteration; pass opt="-O2" for final builds.
     Objects are cached: a source is skipped when its .o is newer than
     the source and the compile stamp (opt/flags/source size+mtime)
     matches, so resumes only rebuild what changed."""
+    if cancel_token is not None:
+        cancel_token.check()
     if not sources:
         raise ValueError("compile_guest: no sources given")
     missing = [str(s) for s in sources if not Path(s).is_file()]
@@ -121,7 +130,10 @@ def compile_guest(sources: list[Path], out_dylib: Path,
     obj_dir = out_dylib.parent / "obj"
     obj_dir.mkdir(parents=True, exist_ok=True)
     includes = [f"-I{APP_DIR / 'stubs' / 'include'}"] + [f"-I{d}" for d in (include_dirs or [])]
-    flags = ["-target", f"arm64-apple-ios{min_ios}", opt, *includes]
+    # Lifted guest code uses no exceptions/RTTI (verified syntax-
+    # check on real PPU/SPU chunks); -w silences warning spam.
+    flags = ["-target", f"arm64-apple-ios{min_ios}", opt,
+             "-fno-exceptions", "-fno-rtti", "-w", *includes]
     # Headers stamp: newest mtime across include dirs invalidates cache.
     header_stamp = 0.0
     for d in [APP_DIR / "stubs" / "include", *(include_dirs or [])]:
@@ -158,13 +170,21 @@ def compile_guest(sources: list[Path], out_dylib: Path,
 
         def build_one(item):
             index, src, obj, _ = item
+            if cancel_token is not None:
+                cancel_token.check()
+            log(f"[compile] \u25b6 {index + 1}/{len(sources)} {src.name} \u2026")
             argv = [info["clang"], *flags, "-c", str(src), "-o", str(obj)]
-            proc = subprocess.run(argv, capture_output=True, text=True,
-                                  creationflags=_NO_WINDOW)
+            if cancel_token is not None:
+                proc = cancel_token.run(argv)  # raises BuildCancelled
+            else:
+                proc = subprocess.run(argv, capture_output=True, text=True,
+                                      creationflags=_NO_WINDOW)
             if proc.returncode != 0:
                 tail = (proc.stderr or proc.stdout or "").strip()[-4000:]
                 raise RuntimeError(
                     f"compile failed ({proc.returncode}): {src.name}\n{tail}")
+            st = src.stat()
+            entries[obj.name] = {"size": st.st_size, "mtime": st.st_mtime}
             return item
 
         with ThreadPoolExecutor(max_workers=min(jobs, len(todo))) as pool:
@@ -175,8 +195,8 @@ def compile_guest(sources: list[Path], out_dylib: Path,
                     done_count += 1
                     st = src.stat()
                     entries[obj.name] = {"size": st.st_size, "mtime": st.st_mtime}
-                    log(f"[compile] {done_count}/{len(sources)} {src.name} "
-                        f"({time.monotonic() - started:.0f}s)")
+                    log(f"[compile] \u2713 {index + 1}/{len(sources)} "
+                        f"{src.name} ({time.monotonic() - started:.0f}s)")
             except BaseException:
                 for fut in futures:
                     fut.cancel()  # pending chunks never start; running finish
@@ -193,7 +213,9 @@ def compile_guest(sources: list[Path], out_dylib: Path,
             "-o", str(out_dylib),
             *[str(o) for o in objects],
             *[str(s) for s in STUBS]]
-    _run(argv, log)
+    if cancel_token is not None:
+        cancel_token.check()
+    _run(argv, log, cancel_token=cancel_token)
     log(f"guest.dylib: {out_dylib} ({out_dylib.stat().st_size} bytes)")
     return out_dylib
 

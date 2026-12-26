@@ -238,16 +238,39 @@ def command_extract_iso(args: argparse.Namespace) -> int:
     return 0
 
 
-def _run_stage(name: str, argv: list[str], log_path: Path) -> None:
+def _run_stage(name: str, argv: list[str], log_path: Path,
+               cancel_token=None) -> None:
     with log_path.open('w', encoding='utf-8') as log:
-        result = subprocess.run(argv, stdout=log, stderr=subprocess.STDOUT, check=False, creationflags=_NO_WINDOW)
-    if result.returncode != 0:
+        if cancel_token is None:
+            result = subprocess.run(argv, stdout=log, stderr=subprocess.STDOUT, check=False, creationflags=_NO_WINDOW)
+            returncode = result.returncode
+        else:
+            # Duck-typed CancelToken (app/cancel.py): registered so
+            # Cancel kills the lifter tree; raises BuildCancelled.
+            import time as _time
+            proc = cancel_token.popen(argv, stdout=log,
+                                      stderr=subprocess.STDOUT)
+            cancelled_at = None
+            try:
+                while proc.poll() is None:
+                    if cancel_token.cancelled:
+                        if cancelled_at is None:
+                            cancelled_at = _time.monotonic()
+                            cancel_token.kill(proc)
+                        elif _time.monotonic() - cancelled_at > 1.0:
+                            cancel_token.kill(proc, force=True)
+                    _time.sleep(0.1)
+            finally:
+                cancel_token.unregister(proc)
+            cancel_token.check()
+            returncode = proc.returncode
+    if returncode != 0:
         tail = log_path.read_text(encoding='utf-8', errors='ignore')[-4000:]
-        raise RuntimeError(f'{name} failed with exit {result.returncode}:\n{tail}')
+        raise RuntimeError(f'{name} failed with exit {returncode}:\n{tail}')
 
 
 def lift_game(ps3recomp: Path, elf: Path, title_id: str, out: Path,
-              log=print) -> dict:
+              log=print, cancel_token=None) -> dict:
     """Run pinned ps3recomp PPU/SPU lifters; raise on any failure.
 
     Generated guest code is game-derived: it stays in the private build
@@ -292,8 +315,11 @@ def lift_game(ps3recomp: Path, elf: Path, title_id: str, out: Path,
                       '--constructor', '--title', title_id]),
     ]
     for name, argv in stages:
+        if cancel_token is not None:
+            cancel_token.check()
         log(f'[lift:{name}] ' + ' '.join(argv))
-        _run_stage(name, argv, out / f'{name}.log')
+        _run_stage(name, argv, out / f'{name}.log',
+                   cancel_token=cancel_token)
     manifest = {
         'titleId': title_id,
         'elf': str(elf),

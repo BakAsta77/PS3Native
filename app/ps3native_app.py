@@ -28,6 +28,7 @@ sys.path.insert(0, str(APP_DIR))
 sys.path.insert(0, str(ROOT / "builder"))
 
 import guest_build  # noqa: E402
+from cancel import BuildCancelled, CancelToken  # noqa: E402
 
 # --- design tokens ----------------------------------------------------
 BG = "#0a0c14"        # deep navy-black hero background
@@ -43,6 +44,8 @@ ACCENT_HOVER = "#f2c465"
 ACCENT_INK = "#191204"
 GREEN = "#9fe8b4"
 RED = "#f87171"
+DANGER = "#c0392b"      # cancel pill fill
+DANGER_HOVER = "#e74c3c"
 AMBER = "#fbbf24"
 BLUE = "#7dd3fc"
 
@@ -67,7 +70,7 @@ def parse_stage(line: str) -> str | None:
 def classify_line(line: str) -> str:
     """Log colour class: blocked/error/success/command/stage/info."""
     s = line.strip()
-    if s.startswith("BLOCKED"):
+    if s.startswith("BLOCKED") or s.startswith("[cancel]"):
         return "blocked"
     if s.startswith("ERROR") or "Traceback" in s:
         return "error"
@@ -89,9 +92,12 @@ class StageTracker:
     def reset(self) -> None:
         self.states = {s: "pending" for s in STAGES}
         self.current: str | None = None
+        self.cancelled = False
 
     def feed(self, line: str) -> dict[str, str]:
         kind = classify_line(line)
+        if line.strip().startswith("[cancel]"):
+            self.cancelled = True
         if kind in ("blocked", "error"):
             # Blame the active stage; if it already finished (e.g.
             # verify passed, decrypt blocked before logging), blame
@@ -572,6 +578,35 @@ def scene_ppm_cached(w, h, cache_dir=None):
     return data
 
 
+def cached_ppm(name: str, render, cache_dir=None) -> bytes:
+    """PPM bytes disk-cached in app/.cache; render() on miss.
+
+    Pill/node bitmaps are pure functions of their key, so caching
+    across launches skips the pure-Python pixel loops at startup.
+    Cache failures are non-fatal."""
+    cache_dir = Path(cache_dir) if cache_dir else APP_DIR / ".cache"
+    safe = re.sub(r"[^A-Za-z0-9_.-]+", "_", name)
+    path = cache_dir / f"{safe}.ppm"
+    try:
+        data = path.read_bytes()
+        head, _, body = data.partition(b"255\n")
+        dims = head.split()
+        if len(dims) == 3 and dims[0] == b"P6" and \
+                len(body) == int(dims[1]) * int(dims[2]) * 3:
+            return data
+    except OSError:
+        pass
+    data = render()
+    try:
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_suffix(".tmp")
+        tmp.write_bytes(data)
+        tmp.replace(path)
+    except OSError:
+        pass
+    return data
+
+
 def _pill_pixels(w, h, fill, edge, bg_fn, sheen=None):
     """Yield (r,g,b) per pixel, row-major. Smooth specular (per-row)
     + smooth diagonal sheen (per-column factor, cosine falloff --
@@ -699,7 +734,8 @@ def gui() -> int:
     tracker = StageTracker()
     busy = threading.Lock()
     pulse = {"on": True}
-    state = {"busy": False, "status": "Ready", "tools": None,
+    state = {"busy": False, "building": False, "cancelling": False,
+             "token": None, "status": "Ready", "tools": None,
              "scale": 1.0, "ox": 0.0, "oy": 0.0, "size": (0, 0),
              "dw": 1280.0, "dh": 800.0, "panels": PANELS}
     images: dict = {}   # keep PhotoImage references alive
@@ -763,14 +799,21 @@ def gui() -> int:
         if img is None:
             def bg_fn(px, py):
                 return scene_colour(dx + px / s, dy + py / s)
-            img = tk.PhotoImage(
-                data=pill_ppm(pw, ph, fill, edge, bg_fn, sheen))
+            img = tk.PhotoImage(data=cached_ppm(
+                f"pill-{key}-{pw}x{ph}-{round(state['dw'])}-"
+                f"{round(dx)}-{round(dy)}-{sheen}",
+                lambda: pill_ppm(pw, ph, fill, edge, bg_fn, sheen)))
             images[(key, pw, ph, round(state["dw"]))] = img
         return img
 
-    def draw_button(tag, dx, dy, w, h, label, primary, command):
-        disabled = state["busy"]
-        if primary:
+    def draw_button(tag, dx, dy, w, h, label, primary, command,
+                    danger=False, enabled=None):
+        disabled = state["busy"] if enabled is None else not enabled
+        if danger:
+            fill = "#6e2a22" if disabled else DANGER
+            edge = fill
+            ink = "#d8a49c" if disabled else "#ffffff"
+        elif primary:
             fill = "#7a6234" if disabled else ACCENT
             edge = fill
             ink = "#2a1e08" if disabled else ACCENT_INK
@@ -787,9 +830,10 @@ def gui() -> int:
         if not disabled:
             def hover(_e, on=True):
                 canvas.configure(cursor="hand2" if on else "")
-                if primary:
+                if primary or danger:
+                    hov_fill = DANGER_HOVER if danger else ACCENT_HOVER
                     hov = pill_image(f"{tag}-hov", dx, dy, w, h,
-                                     ACCENT_HOVER, ACCENT_HOVER)
+                                     hov_fill, hov_fill)
                     base = pill_image(f"{tag}-{fill}-{edge}", dx, dy,
                                       w, h, fill, edge)
                     for item in canvas.find_withtag(tag):
@@ -799,7 +843,7 @@ def gui() -> int:
             canvas.tag_bind(tag, "<Enter>", lambda e: hover(e, True))
             canvas.tag_bind(tag, "<Leave>", lambda e: hover(e, False))
             canvas.tag_bind(tag, "<Button-1>", lambda _e: command())
-            if primary:
+            if primary and not danger:
                 sheen_state = {"q": -1, "t": 0.0}
                 def sheen_motion(e):
                     import time as _time
@@ -834,13 +878,17 @@ def gui() -> int:
                 nx = state["panels"]["pipe"][0] + 38
                 def bg_fn(px, py, dy=dy, s=s, nx=nx):
                     return scene_colour(nx + px / s, dy - 13 + py / s)
-                img = tk.PhotoImage(data=node_ppm(
-                    st, i, pulse["on"], size=size, bg=bg_fn))
+                img = tk.PhotoImage(data=cached_ppm(
+                    f"node-{st}-{i}-{pulse['on']}-{size}-"
+                    f"{round(state['dw'])}-{round(nx)}-{round(dy)}",
+                    lambda: node_ppm(st, i, pulse["on"], size=size,
+                                     bg=bg_fn)))
                 images[key] = img
             canvas.create_image(X(state["panels"]["pipe"][0] + 38), Y(dy), image=img,
                                 anchor="center", tags="tracker")
             suffix = " — parallel" if stage == "compile" and \
-                st == "active" else ""
+                st == "active" else " — cancelled" if \
+                st == "blocked" and tracker.cancelled else ""
             text(state["panels"]["pipe"][0] + 70, dy, STAGE_LABELS[stage] + suffix,
                  F(16, "bold" if st in ("active", "blocked")
                    else "normal"),
@@ -876,6 +924,10 @@ def gui() -> int:
         w, h = root.winfo_width(), root.winfo_height()
         if w < 100 or h < 100 or (w, h) == state["size"]:
             return
+        if state["size"] != (0, 0) and \
+                abs(w - state["size"][0]) <= 8 and \
+                abs(h - state["size"][1]) <= 8:
+            return  # minor resize: scene stays, no re-render
         state["size"] = (w, h)
         s, dw_d, dh_d, panels = compute_layout(w, h)
         state["scale"] = s
@@ -921,8 +973,15 @@ def gui() -> int:
             text(cx + cw / 2, 387, chip, F(14), "#e8e2d2",
                  anchor="center")
             cx += cw + 12
-        draw_button("build", 80, 420, 330, 64, "▶  BUILD GAME", True,
-                    do_build_game)
+        if state["building"]:
+            draw_button("cancel", 80, 420, 330, 64,
+                        "■  CANCELLING…" if state["cancelling"]
+                        else "■  CANCEL BUILD", True, cancel_build,
+                        danger=True,
+                        enabled=not state["cancelling"])
+        else:
+            draw_button("build", 80, 420, 330, 64, "▶  BUILD GAME",
+                        True, do_build_game)
         draw_button("inspect", 428, 420, 220, 64, "Inspect ISO",
                     False, do_inspect_iso)
         # pipeline + tools titles
@@ -965,7 +1024,7 @@ def gui() -> int:
     def on_resize(_e):
         if resize_job["id"]:
             root.after_cancel(resize_job["id"])
-        resize_job["id"] = root.after(140, layout)
+        resize_job["id"] = root.after(250, layout)
     root.bind("<Configure>", on_resize)
 
     pulse_job = {"id": None}
@@ -985,24 +1044,51 @@ def gui() -> int:
             pulse_job["id"] = root.after(600, tick)
 
     def refresh_status():
-        state["tools"] = tool_status()
-        draw_tools()
+        def check():
+            tools = tool_status()  # node subprocess: keep off UI thread
+            def apply():
+                state["tools"] = tools
+                draw_tools()
+            root.after(0, apply)
+        threading.Thread(target=check, daemon=True).start()
+
+    log_queue: list[str] = []
+    log_flush = {"id": None}
+    LOG_CAP = 2000  # lines kept; oldest dropped (export before cap)
 
     def say(msg: str) -> None:
-        def append():
+        # Batch: queue lines, flush at most every 50ms so a chatty
+        # compile does not redraw tracker/log per line.
+        log_queue.append(msg)
+        if log_flush["id"] is None:
+            try:
+                log_flush["id"] = root.after(50, flush_log)
+            except Exception:
+                flush_log()
+
+    def flush_log() -> None:
+        log_flush["id"] = None
+        if not log_queue:
+            return
+        lines, log_queue[:] = log_queue[:], []
+        for msg in lines:
             tracker.feed(msg)
-            draw_tracker()
-            ensure_pulse()
+        draw_tracker()
+        ensure_pulse()
+        log.configure(state="normal")
+        for msg in lines:
             kind = classify_line(msg)
             if kind == "stage" and any(h in msg for h in _DONE_HINTS):
                 kind = "done"
-            log.configure(state="normal")
             log.insert("end", msg + "\n", kind)
-            log.see("end")
-            log.configure(state="disabled")
-        root.after(0, append)
+        total = int(log.index("end-1c").split(".")[0])
+        if total > LOG_CAP:
+            log.delete("1.0", f"{total - LOG_CAP + 1}.0")
+        log.see("end")
+        log.configure(state="disabled")
 
     def copy_log():
+        flush_log()
         root.clipboard_clear()
         root.clipboard_append(log.get("1.0", "end"))
         state["status"] = "Log copied"
@@ -1010,6 +1096,7 @@ def gui() -> int:
         layout()
 
     def export_log():
+        flush_log()
         path = filedialog.asksaveasfilename(
             title="Export log", defaultextension=".log",
             initialfile="ps3native.log",
@@ -1034,10 +1121,13 @@ def gui() -> int:
         state["size"] = (0, 0)
         layout()
 
-    def work(fn, label="Working…") -> None:
+    def work(fn, label="Working…", building=False, token=None) -> None:
         if not busy.acquire(blocking=False):
             say("Already working — wait for the current job to finish.")
             return
+        state["building"] = building
+        state["cancelling"] = False
+        state["token"] = token
         root.after(0, lambda: set_busy(True, label))
 
         def run() -> None:
@@ -1045,9 +1135,25 @@ def gui() -> int:
                 _guard(fn)
             finally:
                 busy.release()
+                state["building"] = False
+                state["cancelling"] = False
+                state["token"] = None
                 root.after(0, lambda: (set_busy(False),
                                        refresh_status()))
         threading.Thread(target=run, daemon=True).start()
+
+    def cancel_build() -> None:
+        """One click, no dialog: kill subprocess trees, stop pipeline.
+        Cached objects/work stay, so Build again resumes."""
+        token = state["token"]
+        if not state["building"] or token is None or \
+                state["cancelling"]:
+            return
+        state["cancelling"] = True
+        state["status"] = "Cancelling build…"
+        state["size"] = (0, 0)
+        layout()
+        token.cancel()
 
     def _guard(fn) -> None:
         try:
@@ -1080,13 +1186,19 @@ def gui() -> int:
             return
         tracker.reset()
         draw_tracker()
+        token = CancelToken()
 
         def run() -> None:
             import pipeline
             try:
                 manifest = pipeline.build_game(
                     Path(path), ROOT / "profiles" / "BLES00758.json",
-                    APP_DIR / "work", APP_DIR / "output", log=say)
+                    APP_DIR / "work", APP_DIR / "output", log=say,
+                    cancel_token=token)
+            except BuildCancelled:
+                say("[cancel] build cancelled by user — cached "
+                    "objects and work preserved; Build again resumes.")
+                return
             except pipeline.PipelineBlocked as exc:
                 say(f"BLOCKED: {exc}")
                 return
@@ -1095,14 +1207,30 @@ def gui() -> int:
                 f"{APP_DIR / 'output' / manifest['titleId']}")
             say("Sign/install with your external signing app — "
                 "see INSTALL.txt.")
-        work(run, "Building game…")
+        work(run, "Building game…", building=True, token=token)
 
+    if os.environ.get("PS3NATIVE_DEMO_BUILDING"):
+        # Screenshot hook only: show mid-build UI with Cancel pill.
+        state["busy"] = state["building"] = True
+        state["status"] = "Building game…"
+        for _s in STAGES[:5]:
+            tracker.states[_s] = "done"
+        tracker.states["compile"] = "active"
+        tracker.current = "compile"
     root.update_idletasks()
-    layout()
-    refresh_status()
+    layout()  # first paint before any tool subprocess runs
+    root.after(50, refresh_status)
     say("Welcome. Build game from ISO runs inspect → extract → verify "
         "→ decrypt → lift → compile → package (resumable).")
     say("Supported profiles: see profiles/. Bring your own dump.")
+    if os.environ.get("PS3NATIVE_DEMO_BUILDING"):
+        for _line in ("[verify] profile executable hash(es) match",
+                      "[lift] already done (18 guest sources), skipping",
+                      "[compile] 18 source(s), -O1, 3 parallel job(s)",
+                      "[compile] \u25b6 3/18 ppu_recomp_002.cpp \u2026",
+                      "[compile] \u25b6 4/18 ppu_recomp_003.cpp \u2026",
+                      "[compile] \u2713 1/18 ppu_recomp_000.cpp (42s)"):
+            say(_line)
     root.mainloop()
     return 0
 

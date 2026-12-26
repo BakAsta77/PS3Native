@@ -29,6 +29,7 @@ for _p in (APP_DIR, ROOT / "builder"):
         sys.path.insert(0, str(_p))
 
 import guest_build  # noqa: E402
+from cancel import BuildCancelled, CancelToken  # noqa: E402,F401
 import ps3native_builder as builder  # noqa: E402
 
 LIFT_TOOLS = ["ppu_loader.py", "ppu_lifter.py", "gen_hle_nids.py",
@@ -107,10 +108,13 @@ class _State:
         tmp.replace(self.path)  # atomic: a crash mid-write keeps old state
 
 
-def _copy_tree_resumable(src: Path, dst: Path, log) -> int:
+def _copy_tree_resumable(src: Path, dst: Path, log,
+                         cancel_token=None) -> int:
     """Copy src->dst skipping same-size files; returns files copied."""
     copied = 0
     for path in sorted(src.rglob("*")):
+        if cancel_token is not None:
+            cancel_token.check()
         if path.is_dir():
             continue
         target = dst / path.relative_to(src)
@@ -126,10 +130,16 @@ def _copy_tree_resumable(src: Path, dst: Path, log) -> int:
 def build_game(iso: Path, profile_path: Path, work_dir: Path,
                out_root: Path, log=print,
                ps3recomp: Path | None = None,
-               self_decryptor: Path | None = None) -> dict:
+               self_decryptor: Path | None = None,
+               cancel_token=None) -> dict:
     """Run the full pipeline. Returns manifest dict. Raises
     PipelineBlocked with a user-actionable message when a tool/input
     is missing; completed stages are skipped on the next run."""
+    def check_cancel() -> None:
+        if cancel_token is not None:
+            cancel_token.check()
+
+    check_cancel()
     iso, profile_path = Path(iso), Path(profile_path)
     work_dir, out_root = Path(work_dir), Path(out_root)
     if not iso.is_file():
@@ -159,6 +169,7 @@ def build_game(iso: Path, profile_path: Path, work_dir: Path,
     output = out_root / title_id
     log(f"[inspect] {title_id}, {info['fileCount']} files in ISO")
 
+    check_cancel()
     # --- extract -----------------------------------------------------
     if state.has("extract") and (extracted / "PS3_GAME").is_dir():
         log("[extract] already done, skipping")
@@ -169,6 +180,7 @@ def build_game(iso: Path, profile_path: Path, work_dir: Path,
             f"{report['totalBytes'] / 2**30:.2f} GiB")
         state.mark("extract", {"fileCount": report["fileCount"]})
 
+    check_cancel()
     # --- verify profile hash ----------------------------------------
     results = builder.inspect_game(profile, extracted)
     bad = [r for r in results if not r["matches"]]
@@ -183,6 +195,7 @@ def build_game(iso: Path, profile_path: Path, work_dir: Path,
     log("[verify] profile executable hash(es) match")
     state.mark("verify", {"executables": [r["path"] for r in results]})
 
+    check_cancel()
     # --- decrypt SELF -> EBOOT.elf -----------------------------------
     usrdir = extracted / "PS3_GAME" / "USRDIR"
     elf = usrdir / "EBOOT.elf"
@@ -195,9 +208,13 @@ def build_game(iso: Path, profile_path: Path, work_dir: Path,
         node = shutil.which("node")
         if decryptor and node:
             log(f"[decrypt] running {decryptor.name} via node…")
-            proc = subprocess.run(
-                [node, str(decryptor), str(usrdir / "EBOOT.BIN"), str(elf)],
-                capture_output=True, text=True, creationflags=_NO_WINDOW)
+            argv = [node, str(decryptor), str(usrdir / "EBOOT.BIN"),
+                    str(elf)]
+            if cancel_token is not None:
+                proc = cancel_token.run(argv)
+            else:
+                proc = subprocess.run(argv, capture_output=True, text=True,
+                                      creationflags=_NO_WINDOW)
             if proc.returncode != 0 or not elf.is_file():
                 raise PipelineBlocked(
                     "SELF decryption failed:\n"
@@ -214,6 +231,7 @@ def build_game(iso: Path, profile_path: Path, work_dir: Path,
     log("[decrypt] EBOOT.elf ready")
     state.mark("decrypt", {"elfSha256": builder.sha256_file(elf)})
 
+    check_cancel()
     # --- lift ---------------------------------------------------------
     recompiled = lift_dir / "recompiled"
     spu_dir = lift_dir / "spu"
@@ -234,7 +252,8 @@ def build_game(iso: Path, profile_path: Path, work_dir: Path,
                 "skipped. Lifted guest code stays in your private work "
                 "folder and is never uploaded.")
         log(f"[lift] lifting PPU/SPU with {tools_root} (this takes a while)…")
-        builder.lift_game(tools_root, elf, title_id, lift_dir, log=log)
+        builder.lift_game(tools_root, elf, title_id, lift_dir, log=log,
+                          cancel_token=cancel_token)
         sources = sorted(recompiled.glob("ppu_recomp_*.cpp")) + \
             sorted(recompiled.glob("ppu_hle_nids.cpp")) + \
             sorted(spu_dir.glob("*.c"))
@@ -243,6 +262,7 @@ def build_game(iso: Path, profile_path: Path, work_dir: Path,
         state.mark("lift", {"sources": len(sources)})
         log(f"[lift] {len(sources)} guest source file(s)")
 
+    check_cancel()
     # --- compile guest (parallel, cached) ---------------------------
     output.mkdir(parents=True, exist_ok=True)
     guest = output / "guest.dylib"
@@ -260,12 +280,15 @@ def build_game(iso: Path, profile_path: Path, work_dir: Path,
                             if d.is_dir()]
         log(f"[compile] {len(sources)} source(s), parallel -O1…")
         guest_build.compile_guest(sources, guest,
-                                  include_dirs=include_dirs, log=log)
+                                  include_dirs=include_dirs, log=log,
+                                  cancel_token=cancel_token)
         state.mark("compile", {"guestBytes": guest.stat().st_size})
 
+    check_cancel()
     # --- package -------------------------------------------------------
     data_dir = output / "data"
-    _copy_tree_resumable(extracted / "PS3_GAME", data_dir / "PS3_GAME", log)
+    _copy_tree_resumable(extracted / "PS3_GAME", data_dir / "PS3_GAME",
+                         log, cancel_token=cancel_token)
     (data_dir / "dev_hdd0").mkdir(parents=True, exist_ok=True)
     (data_dir / "savedata").mkdir(parents=True, exist_ok=True)
     manifest = {
