@@ -13,6 +13,7 @@ functions so it is unit-testable without a display.
 from __future__ import annotations
 
 import json
+import queue
 import os
 import re
 import shutil
@@ -265,6 +266,9 @@ def run_cli(argv: list[str]) -> int:
             print("usage: ps3native_app.py build <game.iso> [profile.json]")
             return 2
         import pipeline
+        if len(argv) > 3:
+            print("usage: ps3native_app.py build <game.iso> [profile.json]")
+            return 2
         profile = Path(argv[2]) if len(argv) > 2 else ROOT / "profiles" / "BLES00758.json"
         try:
             manifest = pipeline.build_game(
@@ -276,9 +280,16 @@ def run_cli(argv: list[str]) -> int:
         print(json.dumps(manifest, indent=2))
         return 0
     if argv and argv[0] == "demo":
+        if len(argv) > 2:
+            print("usage: ps3native_app.py demo [output.dylib]")
+            return 2
         out = Path(argv[1]) if len(argv) > 1 else APP_DIR / "output" / "guest.dylib"
         guest_build.compile_guest([APP_DIR / "demo" / "guest_demo.c"], out)
         return 0
+    if argv:
+        print("usage: ps3native_app.py [doctor | demo [out] | "
+              "build <game.iso> [profile.json]]")
+        return 2
     return gui()
 
 
@@ -332,6 +343,8 @@ def compute_layout(w, h):
     Wide windows grow design width (hero stretches, right column
     anchors right); tall windows grow design height (log stretches).
     Returns (scale, design_w, design_h, panels dict)."""
+    if w <= 0 or h <= 0:
+        raise ValueError("compute_layout: window size must be positive")
     if w / h >= DESIGN_W / DESIGN_H:
         scale = h / DESIGN_H
         dw, dh = w / scale, float(DESIGN_H)
@@ -557,6 +570,8 @@ def scene_ppm_cached(w, h, cache_dir=None):
     First launch renders (half-res in layout, <1s); later launches
     load the PPM from disk in milliseconds. Cache failures are
     non-fatal -- fall back to rendering."""
+    if not (1 <= w <= 8192 and 1 <= h <= 8192):
+        raise ValueError(f"scene size out of range: {w}x{h}")
     cache_dir = Path(cache_dir) if cache_dir else APP_DIR / ".cache"
     path = cache_dir / f"scene-v{SCENE_VERSION}-{w}x{h}.ppm"
     header = b"P6\n%d %d\n255\n" % (w, h)
@@ -585,17 +600,19 @@ def cached_ppm(name: str, render, cache_dir=None) -> bytes:
     across launches skips the pure-Python pixel loops at startup.
     Cache failures are non-fatal."""
     cache_dir = Path(cache_dir) if cache_dir else APP_DIR / ".cache"
-    safe = re.sub(r"[^A-Za-z0-9_.-]+", "_", name)
+    safe = re.sub(r"[^A-Za-z0-9_.-]+", "_", name).strip(".") or "cache"
     path = cache_dir / f"{safe}.ppm"
     try:
         data = path.read_bytes()
         head, _, body = data.partition(b"255\n")
         dims = head.split()
-        if len(dims) == 3 and dims[0] == b"P6" and \
-                len(body) == int(dims[1]) * int(dims[2]) * 3:
-            return data
-    except OSError:
-        pass
+        if len(dims) == 3 and dims[0] == b"P6":
+            cw, ch = int(dims[1]), int(dims[2])
+            if 1 <= cw <= 8192 and 1 <= ch <= 8192 and \
+                    len(body) == cw * ch * 3:
+                return data
+    except (OSError, ValueError):
+        pass  # corrupt cache: re-render below
     data = render()
     try:
         cache_dir.mkdir(parents=True, exist_ok=True)
@@ -727,7 +744,10 @@ def gui() -> int:
         root._ps3native_icon = _icon  # keep reference alive
     except Exception:
         pass
-    root.geometry(os.environ.get("PS3NATIVE_GEOMETRY", "1280x800"))
+    _geometry = os.environ.get("PS3NATIVE_GEOMETRY", "1280x800")
+    root.geometry(_geometry if re.fullmatch(
+        r"\d{3,5}x\d{3,5}([+-]\d+)?([+-]\d+)?", _geometry)
+        else "1280x800")
     root.minsize(1040, 650)
     root.configure(bg="#0a0a10")
 
@@ -1057,28 +1077,30 @@ def gui() -> int:
             def apply():
                 state["tools"] = tools
                 draw_tools()
-            root.after(0, apply)
+            post_ui(apply)
         threading.Thread(target=check, daemon=True).start()
 
-    log_queue: list[str] = []
-    log_flush = {"id": None}
+    # Worker threads never touch Tk: say()/post_ui() only enqueue;
+    # poll_queues() on the main thread drains both every 50 ms.
+    log_queue: queue.Queue = queue.Queue()
+    ui_queue: queue.Queue = queue.Queue()
     LOG_CAP = 2000  # lines kept; oldest dropped (export before cap)
 
+    def post_ui(fn) -> None:
+        ui_queue.put(fn)
+
     def say(msg: str) -> None:
-        # Batch: queue lines, flush at most every 50ms so a chatty
-        # compile does not redraw tracker/log per line.
-        log_queue.append(msg)
-        if log_flush["id"] is None:
-            try:
-                log_flush["id"] = root.after(50, flush_log)
-            except Exception:
-                flush_log()
+        log_queue.put(msg)
 
     def flush_log() -> None:
-        log_flush["id"] = None
-        if not log_queue:
+        lines = []
+        while True:
+            try:
+                lines.append(log_queue.get_nowait())
+            except queue.Empty:
+                break
+        if not lines:
             return
-        lines, log_queue[:] = log_queue[:], []
         for msg in lines:
             tracker.feed(msg)
         draw_tracker()
@@ -1094,6 +1116,16 @@ def gui() -> int:
             log.delete("1.0", f"{total - LOG_CAP + 1}.0")
         log.see("end")
         log.configure(state="disabled")
+
+    def poll_queues() -> None:
+        while True:
+            try:
+                fn = ui_queue.get_nowait()
+            except queue.Empty:
+                break
+            fn()
+        flush_log()
+        root.after(50, poll_queues)
 
     def copy_log():
         flush_log()
@@ -1112,7 +1144,14 @@ def gui() -> int:
                        ("All", "*.*")])
         if not path:
             return
-        Path(path).write_text(log.get("1.0", "end"), encoding="utf-8")
+        try:
+            Path(path).write_text(log.get("1.0", "end"),
+                                  encoding="utf-8")
+        except OSError as exc:
+            state["status"] = f"Log export failed: {exc}"
+            state["size"] = (0, 0)
+            layout()
+            return
         state["status"] = f"Log exported: {path}"
         state["size"] = (0, 0)
         layout()
@@ -1136,7 +1175,7 @@ def gui() -> int:
         state["building"] = building
         state["cancelling"] = False
         state["token"] = token
-        root.after(0, lambda: set_busy(True, label))
+        post_ui(lambda: set_busy(True, label))
 
         def run() -> None:
             try:
@@ -1146,8 +1185,7 @@ def gui() -> int:
                 state["building"] = False
                 state["cancelling"] = False
                 state["token"] = None
-                root.after(0, lambda: (set_busy(False),
-                                       refresh_status()))
+                post_ui(lambda: (set_busy(False), refresh_status()))
         threading.Thread(target=run, daemon=True).start()
 
     def cancel_build() -> None:
@@ -1161,7 +1199,7 @@ def gui() -> int:
         state["status"] = "Cancelling build…"
         state["size"] = (0, 0)
         layout()
-        token.cancel()
+        threading.Thread(target=token.cancel, daemon=True).start()
 
     def _guard(fn) -> None:
         try:
@@ -1232,6 +1270,7 @@ def gui() -> int:
         tracker.current = "compile"
     root.update_idletasks()
     layout()  # first paint before any tool subprocess runs
+    root.after(50, poll_queues)
     root.after(50, refresh_status)
     say("Welcome. Build game from ISO runs inspect → extract → verify "
         "→ decrypt → lift → compile → package (resumable).")

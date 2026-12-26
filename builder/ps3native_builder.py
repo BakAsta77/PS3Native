@@ -21,6 +21,7 @@ import argparse
 import hashlib
 import json
 import platform
+import re
 import shutil
 import subprocess
 _NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
@@ -50,6 +51,11 @@ def load_profile(path: Path) -> dict:
 
 def resolve_game_path(game_dir: Path, profile_path: str) -> Path:
     """Accept either a dump root or the PS3_GAME folder itself."""
+    parts = str(profile_path).split("/")
+    if (not parts or any(part in ("", ".", "..") for part in parts)
+            or "\\" in str(profile_path)
+            or Path(profile_path).is_absolute()):
+        raise ValueError(f"unsafe profile path: {profile_path!r}")
     candidate = game_dir / profile_path
     if candidate.exists():
         return candidate
@@ -58,14 +64,51 @@ def resolve_game_path(game_dir: Path, profile_path: str) -> Path:
     return candidate
 
 
+TITLE_ID_RE = re.compile(r"^[A-Z]{4}[0-9]{5}$")
+_TITLE_ID_BYTES = re.compile(rb"(?<![A-Z0-9])[A-Z]{4}[0-9]{5}(?![0-9])")
+
+
+def parse_sfo_title_id(data: bytes) -> str | None:
+    """TITLE_ID from a PARAM.SFO (PSF) blob, bounds-checked.
+
+    Falls back to a title-id-shaped token search for malformed or
+    synthetic PARAM.SFO files (test fixtures carry the bare ID); a
+    well-formed SFO always wins, so other fields cannot spoof it.
+    """
+    if len(data) >= 20 and data[:4] == b"\x00PSF":
+        key_table, data_table, count = struct.unpack_from("<III", data, 8)
+        for i in range(min(count, 512)):
+            entry = 20 + i * 16
+            if entry + 16 > len(data):
+                break
+            key_off, fmt, length, _max, data_off = struct.unpack_from(
+                "<HHIII", data, entry)
+            if fmt not in (0x0200, 0x0204):
+                continue
+            k = key_table + key_off
+            end = data.find(b"\x00", k, min(len(data), k + 64))
+            if end < 0 or data[k:end] != b"TITLE_ID":
+                continue
+            start = data_table + data_off
+            if start + length > len(data):
+                return None
+            value = data[start:start + length].split(b"\x00")[0]
+            try:
+                text = value.decode("ascii")
+            except UnicodeDecodeError:
+                return None
+            return text if TITLE_ID_RE.match(text) else None
+    match = _TITLE_ID_BYTES.search(data)
+    return match.group(0).decode() if match else None
+
+
 def inspect_title_id(game_dir: Path) -> str | None:
-    for candidate in (game_dir / "PS3_GAME" / "PARAM.SFO", game_dir / "PARAM.SFO"):
+    for candidate in (game_dir / "PS3_GAME" / "PARAM.SFO",
+                      game_dir / "PARAM.SFO"):
         if candidate.is_file():
-            data = candidate.read_bytes()[:1024 * 1024]
-            for title_id in (b"BLES00758",):
-                if title_id in data:
-                    return title_id.decode()
-            return "unknown"
+            with candidate.open("rb") as handle:
+                data = handle.read(1024 * 1024)
+            return parse_sfo_title_id(data) or "unknown"
     return None
 
 
@@ -88,85 +131,195 @@ def inspect_game(profile: dict, game_dir: Path) -> list[dict]:
 
 
 
-def _iso_directory_records(handle, extent: int, size: int):
-    handle.seek(extent * 2048)
+# ISO9660 safety caps: a crafted image must not be able to make the
+# builder recurse forever, allocate unbounded directory buffers, or
+# write outside the output tree on any host OS (Windows included).
+_ISO_SECTOR = 2048
+_ISO_MAX_DIR_BYTES = 64 * 1024 * 1024
+_ISO_MAX_DEPTH = 32
+_ISO_MAX_ENTRIES = 1_000_000
+_ISO_BAD_NAME_CHARS = set('\\/:*?"<>|')
+_WINDOWS_RESERVED = (
+    {"CON", "PRN", "AUX", "NUL"}
+    | {f"COM{i}" for i in range(1, 10)}
+    | {f"LPT{i}" for i in range(1, 10)})
+
+
+def _iso_check_name(name: str) -> str:
+    """One ISO9660 path component, safe on POSIX and Windows.
+
+    Rejects separators in either form (``a/b``, ``a\\b``, ``C:\\x``,
+    ``\\\\server\\share``), drive/ADS colons, wildcards, control
+    characters, and dot components.  A trailing dot (the ISO9660
+    ``FILE.;1`` form) is normalised away instead of being silently
+    stripped by Windows into a colliding name.
+    """
+    if name.endswith(".") and name not in (".", ".."):
+        name = name.rstrip(".")
+    if (not name or name in (".", "..")
+            or any(ch in _ISO_BAD_NAME_CHARS or ord(ch) < 0x20
+                   or ord(ch) == 0x7F for ch in name)
+            or name != name.strip()):
+        raise ValueError(f"unsafe ISO path component: {name!r}")
+    return name
+
+
+def _iso_directory_records(handle, extent: int, size: int,
+                           file_size: int):
+    if size > _ISO_MAX_DIR_BYTES:
+        raise ValueError(f"ISO directory too large: {size} bytes")
+    if extent * _ISO_SECTOR + size > file_size:
+        raise ValueError("ISO directory extent outside image")
+    handle.seek(extent * _ISO_SECTOR)
     data = handle.read(size)
+    if len(data) != size:
+        raise ValueError("truncated ISO directory")
     offset = 0
     while offset < len(data):
         length = data[offset]
         if length == 0:
-            offset = ((offset // 2048) + 1) * 2048
+            offset = ((offset // _ISO_SECTOR) + 1) * _ISO_SECTOR
             continue
+        if length < 34 or offset + length > len(data) \
+                or (offset % _ISO_SECTOR) + length > _ISO_SECTOR:
+            raise ValueError("malformed ISO directory record")
         record = data[offset:offset + length]
-        if len(record) < 34:
-            break
         child_extent = struct.unpack_from('<I', record, 2)[0]
         child_size = struct.unpack_from('<I', record, 10)[0]
         flags = record[25]
         name_length = record[32]
+        if name_length == 0 or 33 + name_length > length:
+            raise ValueError("malformed ISO directory record name")
         raw_name = record[33:33 + name_length]
         if raw_name not in (b'\x00', b'\x01'):
-            name = raw_name.decode('ascii', errors='ignore').split(';', 1)[0]
-            yield name, child_extent, child_size, bool(flags & 2), bool(flags & 0x80)
+            try:
+                name = raw_name.decode('ascii')
+            except UnicodeDecodeError as exc:
+                raise ValueError(
+                    f"non-ASCII ISO name: {raw_name!r}") from exc
+            name = _iso_check_name(name.split(';', 1)[0])
+            if child_extent * _ISO_SECTOR + child_size > file_size:
+                raise ValueError(f"ISO extent outside image: {name}")
+            yield name, child_extent, child_size, bool(flags & 2), \
+                bool(flags & 0x80)
         offset += length
+
+
+def _iso_files(handle):
+    """{path: {extents, size}} for a decrypted ISO9660 image.
+
+    Iterative walk with depth/entry caps and a visited-directory
+    set, so a cyclic or self-referential directory tree terminates
+    with an error instead of recursing until the stack blows.
+    Multi-extent files (>~1 GiB, e.g. Bakugan D00.ARC) repeat the
+    name per extent and are concatenated in record order; a repeat
+    name that is not a multi-extent continuation, and any
+    case-insensitive path collision (Windows/macOS filesystems),
+    is an error rather than a silent overwrite.
+    """
+    handle.seek(0, 2)
+    file_size = handle.tell()
+    if file_size < 17 * _ISO_SECTOR:
+        raise ValueError('not an ISO9660 image (too small)')
+    handle.seek(16 * _ISO_SECTOR)
+    pvd = handle.read(_ISO_SECTOR)
+    if len(pvd) < _ISO_SECTOR or pvd[1:6] != b'CD001':
+        raise ValueError('not an ISO9660 image with a primary volume descriptor')
+    root = pvd[156:190]
+    root_extent = struct.unpack_from('<I', root, 2)[0]
+    root_size = struct.unpack_from('<I', root, 10)[0]
+
+    files: dict = {}
+    seen_paths: set = set()
+    visited_dirs: set = set()
+    entries = 0
+    # (extent, size, prefix, depth)
+    stack = [(root_extent, root_size, '', 0)]
+    while stack:
+        extent, size, prefix, depth = stack.pop()
+        if depth > _ISO_MAX_DEPTH:
+            raise ValueError('ISO directory nesting too deep')
+        if (extent, size) in visited_dirs:
+            raise ValueError('cyclic ISO directory tree')
+        visited_dirs.add((extent, size))
+        subdirs = []
+        for name, child_extent, child_size, is_dir, multi in \
+                _iso_directory_records(handle, extent, size, file_size):
+            entries += 1
+            if entries > _ISO_MAX_ENTRIES:
+                raise ValueError('too many ISO entries')
+            child_path = f'{prefix}{name}'
+            folded = child_path.casefold()
+            if is_dir:
+                if folded in seen_paths:
+                    raise ValueError(f'duplicate ISO path: {child_path}')
+                seen_paths.add(folded)
+                subdirs.append((child_extent, child_size,
+                                child_path + '/', depth + 1))
+                continue
+            existing = files.get(child_path)
+            if existing is not None:
+                if not existing['multi']:
+                    raise ValueError(f'duplicate ISO file: {child_path}')
+                existing['extents'].append((child_extent, child_size))
+                existing['size'] += child_size
+                existing['multi'] = multi
+                continue
+            if folded in seen_paths:
+                raise ValueError(
+                    f'ISO path collides case-insensitively: {child_path}')
+            seen_paths.add(folded)
+            files[child_path] = {'extents': [(child_extent, child_size)],
+                                 'size': child_size, 'multi': multi}
+        stack.extend(reversed(subdirs))
+    for entry in files.values():
+        entry.pop('multi', None)
+    return files
+
+
+def _iso_hash_entry(handle, entry) -> str:
+    digest = hashlib.sha256()
+    for extent, extent_size in entry['extents']:
+        handle.seek(extent * _ISO_SECTOR)
+        remaining = extent_size
+        while remaining:
+            chunk = handle.read(min(1024 * 1024, remaining))
+            if not chunk:
+                raise ValueError('truncated ISO file')
+            digest.update(chunk)
+            remaining -= len(chunk)
+    return digest.hexdigest()
 
 
 def inspect_iso(path: Path) -> dict:
     """List a decrypted ISO9660 PS3 disc and hash key files without extracting it."""
-    files = {}
     with path.open('rb') as handle:
-        handle.seek(16 * 2048)
-        pvd = handle.read(2048)
-        if len(pvd) < 2048 or pvd[1:6] != b'CD001':
-            raise ValueError('not an ISO9660 image with a primary volume descriptor')
-        root = pvd[156:190]
-        root_extent = struct.unpack_from('<I', root, 2)[0]
-        root_size = struct.unpack_from('<I', root, 10)[0]
-
-        def walk(extent, size, prefix=''):
-            for name, child_extent, child_size, is_dir, _multi in _iso_directory_records(handle, extent, size):
-                child_path = f'{prefix}{name}'
-                if is_dir:
-                    walk(child_extent, child_size, child_path + '/')
-                else:
-                    # ISO9660 multi-extent files (>~1 GiB, e.g. Bakugan
-                    # D00.ARC) repeat the name per extent; concatenate
-                    # in record order instead of overwriting.
-                    entry = files.setdefault(child_path,
-                                             {'extents': [], 'size': 0})
-                    entry['extents'].append((child_extent, child_size))
-                    entry['size'] += child_size
-
-        walk(root_extent, root_size)
-        result = {'iso': str(path), 'isoSize': path.stat().st_size, 'fileCount': len(files), 'files': {}}
-        for wanted in ('PS3_GAME/PARAM.SFO', 'PS3_GAME/USRDIR/EBOOT.BIN', 'PS3_GAME/ICON0.PNG'):
+        files = _iso_files(handle)
+        result = {'iso': str(path), 'isoSize': path.stat().st_size,
+                  'fileCount': len(files), 'files': {}}
+        detected = None
+        for wanted in ('PS3_GAME/PARAM.SFO', 'PS3_GAME/USRDIR/EBOOT.BIN',
+                       'PS3_GAME/ICON0.PNG'):
             entry = files.get(wanted)
             if not entry:
                 result['files'][wanted] = {'present': False}
                 continue
-            digest = hashlib.sha256()
-            title_found = False
-            for extent, extent_size in entry['extents']:
-                handle.seek(extent * 2048)
-                remaining = extent_size
-                while remaining:
-                    chunk = handle.read(min(1024 * 1024, remaining))
-                    if not chunk:
-                        break
-                    digest.update(chunk)
-                    if b'BLES00758' in chunk:
-                        title_found = True
-                    remaining -= len(chunk)
-            result['files'][wanted] = {
-                'present': True,
-                'size': entry['size'],
-                'sha256': digest.hexdigest(),
-                'containsBLES00758': title_found,
-            }
+            info = {'present': True, 'size': entry['size'],
+                    'sha256': _iso_hash_entry(handle, entry)}
+            if wanted == 'PS3_GAME/PARAM.SFO':
+                # Title ID from the SFO itself (any title, not one
+                # hardcoded ID); read is capped, SFOs are ~2 KiB.
+                handle.seek(entry['extents'][0][0] * _ISO_SECTOR)
+                data = handle.read(min(entry['size'], 1024 * 1024))
+                detected = parse_sfo_title_id(data)
+                # Back-compat field for existing consumers.
+                info['containsBLES00758'] = b'BLES00758' in data
+            result['files'][wanted] = info
         param = result['files'].get('PS3_GAME/PARAM.SFO', {})
         eboot = result['files'].get('PS3_GAME/USRDIR/EBOOT.BIN', {})
-        result['detectedTitleId'] = 'BLES00758' if param.get('containsBLES00758') else None
-        result['readyForProfileHashing'] = bool(param.get('present') and eboot.get('present') and result['detectedTitleId'])
+        result['detectedTitleId'] = detected
+        result['readyForProfileHashing'] = bool(
+            param.get('present') and eboot.get('present') and detected)
         return result
 
 
@@ -180,27 +333,6 @@ def command_inspect_iso(args: argparse.Namespace) -> int:
     return 0 if result['readyForProfileHashing'] else 1
 
 
-def _iso_files(handle):
-    handle.seek(16 * 2048)
-    pvd = handle.read(2048)
-    if len(pvd) < 2048 or pvd[1:6] != b'CD001':
-        raise ValueError('not an ISO9660 image with a primary volume descriptor')
-    root = pvd[156:190]
-    files = {}
-    def walk(extent, size, prefix=''):
-        for name, child_extent, child_size, is_dir, _multi in _iso_directory_records(handle, extent, size):
-            child_path = f'{prefix}{name}'
-            if is_dir:
-                walk(child_extent, child_size, child_path + '/')
-            else:
-                entry = files.setdefault(child_path,
-                                         {'extents': [], 'size': 0})
-                entry['extents'].append((child_extent, child_size))
-                entry['size'] += child_size
-    walk(struct.unpack_from('<I', root, 2)[0], struct.unpack_from('<I', root, 10)[0])
-    return files
-
-
 def iso_file_sizes(path: Path) -> dict:
     """{path: total size} with multi-extent files summed."""
     with path.open('rb') as handle:
@@ -208,7 +340,15 @@ def iso_file_sizes(path: Path) -> dict:
 
 
 def extract_iso(path: Path, out_dir: Path) -> dict:
-    """Extract a decrypted ISO9660 PS3 disc below out_dir, refusing escapes."""
+    """Extract a decrypted ISO9660 PS3 disc below out_dir, refusing escapes.
+
+    A same-size file already on disk is skipped only after its
+    SHA-256 matches the ISO entry (size alone let a stale or
+    truncated-then-padded file pass).  Writes go to a temp file in
+    the destination directory and are renamed into place, so a
+    failed/cancelled extract never leaves a half-written file that
+    a later run might mistake for complete.
+    """
     out_dir.mkdir(parents=True, exist_ok=True)
     root = out_dir.resolve()
     extracted = skipped = total_bytes = 0
@@ -216,32 +356,58 @@ def extract_iso(path: Path, out_dir: Path) -> dict:
     with path.open('rb') as handle:
         files = _iso_files(handle)
         for rel, entry in sorted(files.items()):
-            parts = Path(rel).parts
-            if not parts or any(part in ('', '.', '..') for part in parts):
-                raise ValueError(f'unsafe ISO path: {rel!r}')
+            parts = rel.split('/')
+            for part in parts:
+                _iso_check_name(part)
+                if len(part) > 255 or part.split('.')[0].upper() \
+                        in _WINDOWS_RESERVED:
+                    raise ValueError(f'unsafe ISO path: {rel!r}')
             dest = root.joinpath(*parts)
-            if root not in dest.resolve().parents and dest.resolve() != root:
+            resolved = dest.resolve()
+            if root not in resolved.parents:
                 raise ValueError(f'ISO path escapes output: {rel!r}')
             dest.parent.mkdir(parents=True, exist_ok=True)
-            if dest.is_file() and dest.stat().st_size == entry['size']:
+            if dest.parent.resolve() != root.joinpath(*parts[:-1]).resolve() \
+                    and root not in dest.parent.resolve().parents \
+                    and dest.parent.resolve() != root:
+                raise ValueError(f'ISO path escapes output: {rel!r}')
+            if dest.is_symlink():
+                dest.unlink()  # never write through a planted link
+            if dest.is_file() and dest.stat().st_size == entry['size'] \
+                    and sha256_file(dest) == _iso_hash_entry(handle, entry):
                 skipped += 1
             else:
-                with dest.open('wb') as out:
-                    for extent, extent_size in entry['extents']:
-                        handle.seek(extent * 2048)
-                        remaining = extent_size
-                        while remaining:
-                            chunk = handle.read(min(1024 * 1024, remaining))
-                            if not chunk:
-                                raise ValueError(f'truncated ISO file: {rel}')
-                            out.write(chunk)
-                            remaining -= len(chunk)
+                tmp = dest.parent / (
+                    f".{dest.name}.ps3native-part"
+                    if len(dest.name) < 200 else ".ps3native-part")
+                if tmp.is_symlink():
+                    tmp.unlink()
+                try:
+                    with tmp.open('wb') as out:
+                        for extent, extent_size in entry['extents']:
+                            handle.seek(extent * _ISO_SECTOR)
+                            remaining = extent_size
+                            while remaining:
+                                chunk = handle.read(
+                                    min(1024 * 1024, remaining))
+                                if not chunk:
+                                    raise ValueError(
+                                        f'truncated ISO file: {rel}')
+                                out.write(chunk)
+                                remaining -= len(chunk)
+                    tmp.replace(dest)
+                except BaseException:
+                    tmp.unlink(missing_ok=True)
+                    raise
                 extracted += 1
             total_bytes += entry['size']
-            if Path(rel).suffix.upper() in ('.BIN', '.SELF', '.SPRX', '.PRX', '.ELF'):
-                executables.append({'path': rel, 'size': entry['size'], 'sha256': sha256_file(dest)})
-    return {'iso': str(path), 'outDir': str(out_dir), 'fileCount': len(files),
-            'extracted': extracted, 'skippedSameSize': skipped,
+            if Path(rel).suffix.upper() in ('.BIN', '.SELF', '.SPRX',
+                                            '.PRX', '.ELF'):
+                executables.append({'path': rel, 'size': entry['size'],
+                                    'sha256': sha256_file(dest)})
+    return {'iso': str(path), 'outDir': str(out_dir),
+            'fileCount': len(files), 'extracted': extracted,
+            'skippedSameSize': skipped, 'skippedVerified': skipped,
             'totalBytes': total_bytes, 'executables': executables}
 
 
@@ -293,6 +459,8 @@ def lift_game(ps3recomp: Path, elf: Path, title_id: str, out: Path,
     Generated guest code is game-derived: it stays in the private build
     directory and must never be committed to the public engine repo.
     """
+    if not TITLE_ID_RE.match(str(title_id)):
+        raise ValueError(f'invalid title id: {title_id!r}')
     tools = Path(ps3recomp) / 'tools'
     required = ['ppu_loader.py', 'ppu_lifter.py', 'gen_hle_nids.py',
                 'extract_spu_images.py', 'build_spu_workloads.py',
@@ -357,7 +525,7 @@ def command_lift(args: argparse.Namespace) -> int:
     try:
         manifest = lift_game(Path(args.ps3recomp), Path(args.elf),
                              args.title_id, Path(args.out))
-    except (OSError, RuntimeError) as exc:
+    except (OSError, RuntimeError, ValueError) as exc:
         print(exc)
         return 1
     print(json.dumps(manifest, indent=2))

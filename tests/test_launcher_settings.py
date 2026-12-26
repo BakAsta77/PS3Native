@@ -53,8 +53,8 @@ class LauncherSettingsContractTests(unittest.TestCase):
         self.assertIn("sharpnessCAS: Int = 0", self.store)
         self.assertIn("anisotropicFiltering: Int = 0", self.store)
         # Tolerant-decode fallbacks agree with the defaults.
-        self.assertIn("forKey: .sharpnessCAS) ?? 0", self.store)
-        self.assertIn("forKey: .anisotropicFiltering) ?? 0", self.store)
+        self.assertIn("forKey: .sharpnessCAS)) ?? nil ?? 0", self.store)
+        self.assertIn("forKey: .anisotropicFiltering)) ?? nil ?? 0", self.store)
         self.assertIn("contains(af) ? af : 0", self.store)
         for preset in ('"540p"', '"720p"', '"1080p"', '"1440p"', '"2160p"'):
             self.assertIn(preset, self.store)

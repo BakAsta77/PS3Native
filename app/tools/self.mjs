@@ -33,7 +33,12 @@ async function retailParameters() {
         signal:AbortSignal.timeout(15000)
     })
     check(response.ok)
+    // Cap the download before buffering it: the pinned hash verifies
+    // content, not size.
+    const declared = Number(response.headers.get('content-length'))
+    check(!declared || declared <= 8*1024*1024)
     const data = await response.arrayBuffer()
+    check(data.byteLength <= 8*1024*1024)
     check(await sha256(data) === tableHash)
     const match = /0x0001,\s*KEY_APP,\s*"([0-9a-f]{64})",\s*"([0-9a-f]{32})"/i.exec(new TextDecoder().decode(data))
     check(match)
@@ -83,6 +88,8 @@ export async function extract(file, vault = '') {
     const v = view(bytes)
     check(v.getUint32(0) === 0x53434500 && v.getUint16(10) === 1)
     const elf = offset(v,48), ph = offset(v,56), sh = offset(v,64), si = offset(v,72)
+    check(elf + 64 <= bytes.length && ph <= bytes.length &&
+          sh <= bytes.length && si <= bytes.length)
     check(v.getUint32(elf) === 0x7f454c46 && offset(v,24) <= size)
     const step = v.getUint16(elf+54), count = v.getUint16(elf+56)
     const sections = v.getUint16(elf+58)*v.getUint16(elf+60)
@@ -90,9 +97,11 @@ export async function extract(file, vault = '') {
     const out = new Uint8Array(size)
     function headers() {
         out.fill(0)
+        check(offset(v,elf+32) + step*count <= size)
         out.set(bytes.subarray(elf,elf+64))
         out.set(bytes.subarray(ph,ph+step*count),offset(v,elf+32))
-        if (sections && sh+sections <= bytes.length)
+        if (sections && sh+sections <= bytes.length &&
+            offset(v,elf+40) + sections <= size)
             out.set(bytes.subarray(sh,sh+sections),offset(v,elf+40))
     }
     async function copy(i,start,len,compressed,keys) {
@@ -120,6 +129,7 @@ export async function extract(file, vault = '') {
     const rev = v.getUint16(8)
     try {
         headers()
+        check(si + count*32 <= bytes.length)
         for (let i=0; i<count; i++) {
             const p = si+i*32
             if (offset(v,p)) await copy(i,offset(v,p),offset(v,p+8),v.getUint32(p+16))
@@ -148,10 +158,21 @@ export async function extract(file, vault = '') {
 }
 
 // PS3Native CLI: node self.mjs <EBOOT.BIN> <EBOOT.elf>
-import { readFile, writeFile } from 'node:fs/promises'
-const [, , input, output] = process.argv
-if (!input || !output) { console.error('usage: node self.mjs <EBOOT.BIN> <EBOOT.elf>'); process.exit(2) }
+import { readFile, rename, stat, writeFile } from 'node:fs/promises'
+import { resolve } from 'node:path'
+const [, , input, output, ...extra] = process.argv
+if (!input || !output || extra.length) { console.error('usage: node self.mjs <EBOOT.BIN> <EBOOT.elf>'); process.exit(2) }
+if (resolve(input) === resolve(output)) {
+    console.error('refusing to overwrite the input EBOOT.BIN')
+    process.exit(2)
+}
+const info = await stat(input)
+if (info.size > 32*1024*1024) { console.error(invalid); process.exit(1) }
 const bytes = await readFile(input)
 const blob = await extract(new Blob([bytes]))
-await writeFile(output, Buffer.from(await blob.arrayBuffer()))
+// Atomic: a crash mid-write must not leave a truncated EBOOT.elf
+// that later stages mistake for the decrypted executable.
+const tmp = output + '.part'
+await writeFile(tmp, Buffer.from(await blob.arrayBuffer()))
+await rename(tmp, output)
 console.log(`decrypted ${input} -> ${output}`)

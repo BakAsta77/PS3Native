@@ -93,7 +93,9 @@ final class GuestLoader: ObservableObject {
               frameCounterFn() == counter else { return nil }
         let width = Int(frameWidthFn())
         let height = Int(frameHeightFn())
-        guard width > 0, height > 0, counter > 0 else { return nil }
+        guard width > 0, height > 0, counter > 0,
+              width <= 8192, height <= 8192,
+              width * height <= 16 * 1024 * 1024 else { return nil }
         return (pixels, width, height, counter)
     }
 
@@ -137,6 +139,12 @@ final class GuestLoader: ObservableObject {
     /// Attempt to load the guest. Safe to call repeatedly; a previous
     /// handle is closed first. All failures land in `status` + log.
     func load() {
+        if status == .running {
+            // dlclose under a running guest would pull code out
+            // from under its threads; refuse instead.
+            appendLog("load ignored: guest is running")
+            return
+        }
         unload()
         let candidates = Self.candidateURLs()
         guard let url = candidates.first(where: {
@@ -166,9 +174,9 @@ final class GuestLoader: ObservableObject {
 
         guard let entrySym = dlsym(opened, "ps3native_guest_entry") else {
             let why = Self.lastDlError()
-            status = .failed("ps3native_guest_entry missing: \(why)")
             appendLog("dlsym ps3native_guest_entry failed: \(why)")
-            unload()
+            unload()  // resets status, so set the failure after it
+            status = .failed("ps3native_guest_entry missing: \(why)")
             return
         }
         entryFn = unsafeBitCast(entrySym, to: EntryFn.self)
@@ -198,6 +206,12 @@ final class GuestLoader: ObservableObject {
     /// PLAY: load (if needed) + run entry, off the main thread so
     /// the launcher stays responsive when boot dispatch lands.
     func play() {
+        if status == .running {
+            appendLog("PLAY ignored: guest already running")
+            return
+        }
+        if case .exited = status { load() }       // fresh guest
+        if case .entryRan = status { load() }     // after sync failure
         if entryFn == nil { load() }
         guard entryFn != nil else { return }
         // Save/cache dirs + PS3_*_ROOT env must exist before the
@@ -359,6 +373,10 @@ final class GuestLoader: ObservableObject {
     }
 
     func unload() {
+        if status == .running {
+            appendLog("unload ignored: guest is running")
+            return
+        }
         // Stop polling before dlclose: never call into unloaded code.
         stopPolling()
         bridge.detach()
@@ -394,6 +412,18 @@ final class GuestLoader: ObservableObject {
         // Persist first (append+fsync): if the next thing the guest
         // does is crash, this line is already on disk.
         PersistentLog.shared.append(line)
+        // @Published state is main-thread only; bridge callbacks may
+        // arrive off-main.
+        if Thread.isMainThread {
+            appendLogLine(line)
+        } else {
+            DispatchQueue.main.async { [weak self] in
+                self?.appendLogLine(line)
+            }
+        }
+    }
+
+    private func appendLogLine(_ line: String) {
         logLines.append(line)
         if logLines.count > 60 {
             logLines.removeFirst(logLines.count - 60)

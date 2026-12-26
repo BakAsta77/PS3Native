@@ -37,8 +37,18 @@ def kill_process_tree(proc: subprocess.Popen, force: bool = False) -> None:
             if proc.poll() is None:
                 proc.kill()
         else:
-            os.killpg(os.getpgid(proc.pid),
-                      signal.SIGKILL if force else signal.SIGTERM)
+            # Only signal the group when proc leads its own session
+            # (token.popen guarantees that).  A proc registered from
+            # outside may share OUR process group; killpg there
+            # would kill the builder app itself.
+            pgid = os.getpgid(proc.pid)
+            if pgid == proc.pid and pgid != os.getpgrp():
+                os.killpg(pgid,
+                          signal.SIGKILL if force else signal.SIGTERM)
+            elif force:
+                proc.kill()
+            else:
+                proc.terminate()
     except (ProcessLookupError, PermissionError, OSError,
             subprocess.TimeoutExpired):
         try:
@@ -88,10 +98,15 @@ class CancelToken:
     def popen(self, argv, **kwargs) -> subprocess.Popen:
         """Popen in its own process group/session, registered."""
         self.check()
+        if kwargs.get("shell"):
+            raise ValueError("CancelToken.popen: shell=True unsupported")
         if os.name == "nt":
-            kwargs.setdefault("creationflags", _NO_WINDOW | _NEW_GROUP)
+            # Merge, never let a caller drop the new-group flag the
+            # tree kill relies on.
+            kwargs["creationflags"] = (
+                kwargs.get("creationflags", 0) | _NO_WINDOW | _NEW_GROUP)
         else:
-            kwargs.setdefault("start_new_session", True)
+            kwargs["start_new_session"] = True
         return self.register(subprocess.Popen(argv, **kwargs))
 
     def run(self, argv, capture_output: bool = True,
@@ -118,6 +133,13 @@ class CancelToken:
                             kill_process_tree(proc)
                         elif time.monotonic() - cancelled_at > 1.0:
                             kill_process_tree(proc, force=True)
+                        if time.monotonic() - cancelled_at > 3.0:
+                            # Proc dead but a grandchild that escaped
+                            # the group still holds the pipes:
+                            # communicate() would block forever.
+                            # Abandon the pipes and report cancel.
+                            raise BuildCancelled(
+                                "build cancelled by user")
             if self.cancelled:
                 raise BuildCancelled("build cancelled by user")
             return subprocess.CompletedProcess(argv, proc.returncode,

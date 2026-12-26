@@ -44,6 +44,7 @@ final class PersistentLog {
     private var handle: FileHandle?
     private var redirected = false
     private var sessionStarted = false
+    private var lastRotateFailure: Date?
 
     private static let stampFormatter: DateFormatter = {
         let formatter = DateFormatter()
@@ -141,6 +142,10 @@ final class PersistentLog {
     private func rotateIfNeededLocked() {
         if fd < 0 { openLocked() }
         guard fd >= 0, currentSizeLocked() >= Self.maxBytes else { return }
+        // If rotation keeps failing (permissions), retry at most
+        // once a minute instead of close/rename/reopen per line.
+        if let last = lastRotateFailure,
+           Date().timeIntervalSince(last) < 60 { return }
         // Close our handle/fd first so the rename is clean; guest
         // fd 1/2 still point at the old inode until re-dup2 below,
         // so no guest output is lost in between.
@@ -149,7 +154,12 @@ final class PersistentLog {
         fd = -1
         let fm = FileManager.default
         try? fm.removeItem(at: oldLogURL)
-        try? fm.moveItem(at: logURL, to: oldLogURL)
+        do {
+            try fm.moveItem(at: logURL, to: oldLogURL)
+            lastRotateFailure = nil
+        } catch {
+            lastRotateFailure = Date()
+        }
         openLocked()
         if redirected, fd >= 0 {
             dup2(fd, STDOUT_FILENO)

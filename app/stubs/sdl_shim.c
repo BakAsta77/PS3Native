@@ -201,6 +201,16 @@ static struct SDL_GameController s_controllers[PS3NATIVE_BRIDGE_PADS] = {
 };
 static int s_open[PS3NATIVE_BRIDGE_PADS];
 
+/* A handle is only ever one of our static slots; anything else
+ * (stale/foreign pointer) must not index s_open/pads. */
+static int valid_controller(SDL_GameController *gamecontroller)
+{
+    return gamecontroller >= &s_controllers[0] &&
+           gamecontroller < &s_controllers[PS3NATIVE_BRIDGE_PADS] &&
+           gamecontroller->slot >= 0 &&
+           gamecontroller->slot < (int)PS3NATIVE_BRIDGE_PADS;
+}
+
 int SDL_NumJoysticks(void)
 {
     /* cellPad walks indices 0..n-1; report one past the highest
@@ -251,28 +261,35 @@ SDL_GameController *SDL_GameControllerOpen(int joystick_index)
 
 void SDL_GameControllerClose(SDL_GameController *gamecontroller)
 {
-    if (gamecontroller != NULL)
+    if (valid_controller(gamecontroller))
         s_open[gamecontroller->slot] = 0;
 }
 
 const char *SDL_GameControllerName(SDL_GameController *gamecontroller)
 {
-    if (gamecontroller == NULL || !pad_connected(gamecontroller->slot))
+    if (!valid_controller(gamecontroller) ||
+        !pad_connected(gamecontroller->slot))
         return NULL;
     const char *name = ps3native_host_bridge.pads[gamecontroller->slot].name;
-    return name[0] != '\0' ? name : "PS3Native Touch + Controller";
+    /* Shell writes a NUL within 64 bytes; verify before handing a
+     * possibly unterminated buffer to cellPad's string code. */
+    for (int i = 0; i < 64; i++)
+        if (name[i] == '\0')
+            return i ? name : "PS3Native Touch + Controller";
+    return "PS3Native Touch + Controller";
 }
 
 SDL_bool SDL_GameControllerGetAttached(SDL_GameController *gamecontroller)
 {
-    if (gamecontroller == NULL)
+    if (!valid_controller(gamecontroller))
         return SDL_FALSE;
     return pad_connected(gamecontroller->slot) ? SDL_TRUE : SDL_FALSE;
 }
 
 SDL_bool SDL_GameControllerHasRumble(SDL_GameController *gamecontroller)
 {
-    if (gamecontroller == NULL || !pad_connected(gamecontroller->slot))
+    if (!valid_controller(gamecontroller) ||
+        !pad_connected(gamecontroller->slot))
         return SDL_FALSE;
     return __atomic_load_n(&ps3native_host_bridge.rumble_supported,
                            __ATOMIC_ACQUIRE) ? SDL_TRUE : SDL_FALSE;
@@ -283,7 +300,8 @@ int SDL_GameControllerRumble(SDL_GameController *gamecontroller,
                              Uint16 high_frequency_rumble,
                              Uint32 duration_ms)
 {
-    if (gamecontroller == NULL || !pad_connected(gamecontroller->slot)) {
+    if (!valid_controller(gamecontroller) ||
+        !pad_connected(gamecontroller->slot)) {
         set_error("PS3Native SDL shim: no game controller to rumble");
         return -1;
     }
@@ -307,7 +325,7 @@ void SDL_GameControllerUpdate(void)
 Uint8 SDL_GameControllerGetButton(SDL_GameController *gamecontroller,
                                   SDL_GameControllerButton button)
 {
-    if (gamecontroller == NULL || button < 0 ||
+    if (!valid_controller(gamecontroller) || button < 0 ||
         button >= SDL_CONTROLLER_BUTTON_MAX ||
         !pad_connected(gamecontroller->slot))
         return 0;
@@ -320,7 +338,7 @@ Uint8 SDL_GameControllerGetButton(SDL_GameController *gamecontroller,
 Sint16 SDL_GameControllerGetAxis(SDL_GameController *gamecontroller,
                                  SDL_GameControllerAxis axis)
 {
-    if (gamecontroller == NULL || axis < 0 ||
+    if (!valid_controller(gamecontroller) || axis < 0 ||
         axis >= SDL_CONTROLLER_AXIS_MAX ||
         !pad_connected(gamecontroller->slot))
         return 0; /* centred / trigger released */
@@ -335,6 +353,19 @@ Sint16 SDL_GameControllerGetAxis(SDL_GameController *gamecontroller,
  * resampled/converted badly. */
 #define PS3NATIVE_AUDIO_DEVICE_ID 1u
 static int s_audio_open = 0;
+/* SDL_QueueAudio may be called from more than one guest thread;
+ * the write counter is single-producer by bridge contract, so
+ * serialise queue/open/close with a spinlock. */
+static volatile int s_audio_lock = 0;
+static void audio_lock(void)
+{
+    while (__atomic_test_and_set(&s_audio_lock, __ATOMIC_ACQUIRE)) {
+    }
+}
+static void audio_unlock(void)
+{
+    __atomic_clear(&s_audio_lock, __ATOMIC_RELEASE);
+}
 
 SDL_AudioDeviceID SDL_OpenAudioDevice(const char *device, int iscapture,
                                       const SDL_AudioSpec *desired,
@@ -395,7 +426,8 @@ void SDL_CloseAudioDevice(SDL_AudioDeviceID dev)
                        __ATOMIC_RELEASE);
 }
 
-int SDL_QueueAudio(SDL_AudioDeviceID dev, const void *data, Uint32 len)
+static int queue_audio_locked(SDL_AudioDeviceID dev,
+                              const void *data, Uint32 len)
 {
     if (dev != PS3NATIVE_AUDIO_DEVICE_ID || !s_audio_open ||
         data == NULL) {
@@ -434,6 +466,14 @@ int SDL_QueueAudio(SDL_AudioDeviceID dev, const void *data, Uint32 len)
         return -1;
     }
     return 0;
+}
+
+int SDL_QueueAudio(SDL_AudioDeviceID dev, const void *data, Uint32 len)
+{
+    audio_lock();
+    int rc = queue_audio_locked(dev, data, len);
+    audio_unlock();
+    return rc;
 }
 
 Uint32 SDL_GetQueuedAudioSize(SDL_AudioDeviceID dev)

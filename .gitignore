@@ -30,3 +30,24 @@ app/tools/ps3recomp/
 
 # Rendered scene bitmap cache.
 app/.cache/
+
+# Build products and signing material: never commit.
+*.dylib
+*.o
+*.a
+*.obj
+*.exe
+*.pdb
+*.p12
+*.pfx
+*.mobileprovision
+*.provisionprofile
+*.cer
+*.key
+*.pem
+.env
+.env.*
+!.env.example
+*.log
+*.tmp
+*.pyc

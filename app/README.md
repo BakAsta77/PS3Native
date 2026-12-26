@@ -25,7 +25,7 @@ Guest compile proven; shell app + device dlopen proof pending.
 ## Build game from ISO
 "Build game from ISO…" (or `python ps3native_app.py build <game.iso>`)
 runs inspect → extract → profile-hash verify → SELF decrypt → lift →
-serial guest compile → package into `app/output/<TITLE_ID>/`
+parallel guest compile → package into `app/output/<TITLE_ID>/`
 {<TITLE>-PS3Native.ipa, guest.dylib, data/, build-manifest.json,
 INSTALL.txt}. Sign the IPA externally, install, copy data/ contents
 into the app's Files folder. Resumable:

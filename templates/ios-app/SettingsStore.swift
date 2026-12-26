@@ -180,20 +180,22 @@ struct LauncherSettings: Codable, Equatable {
 
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
-        // Every key optional: a config written by an older/newer build
-        // must never make the launcher fall over.
-        controlMode = try c.decodeIfPresent(ControlMode.self, forKey: .controlMode) ?? .touch
-        internalResolution = try c.decodeIfPresent(
-            InternalResolution.self, forKey: .internalResolution) ?? .p720
-        upscaling = try c.decodeIfPresent(UpscalingMode.self, forKey: .upscaling) ?? .off
-        fxaa = try c.decodeIfPresent(Bool.self, forKey: .fxaa) ?? false
+        // Every key optional AND individually tolerant: an unknown
+        // enum value from a newer build falls back for that field
+        // only, instead of discarding every setting.
+        controlMode = (try? c.decodeIfPresent(ControlMode.self, forKey: .controlMode)) ?? nil ?? .touch
+        internalResolution = (try? c.decodeIfPresent(
+            InternalResolution.self, forKey: .internalResolution))
+            ?? nil ?? .p720
+        upscaling = (try? c.decodeIfPresent(UpscalingMode.self, forKey: .upscaling)) ?? nil ?? .off
+        fxaa = (try? c.decodeIfPresent(Bool.self, forKey: .fxaa)) ?? nil ?? false
         sharpnessCAS = min(100, max(0,
-            try c.decodeIfPresent(Int.self, forKey: .sharpnessCAS) ?? 0))
-        let af = try c.decodeIfPresent(Int.self, forKey: .anisotropicFiltering) ?? 0
+            (try? c.decodeIfPresent(Int.self, forKey: .sharpnessCAS)) ?? nil ?? 0))
+        let af = (try? c.decodeIfPresent(Int.self, forKey: .anisotropicFiltering)) ?? nil ?? 0
         anisotropicFiltering = Self.anisotropicOptions.contains(af) ? af : 0
-        colorProfile = try c.decodeIfPresent(ColorProfile.self, forKey: .colorProfile) ?? .standard
-        hdTextures = try c.decodeIfPresent(Bool.self, forKey: .hdTextures) ?? false
-        showPerfOverlay = try c.decodeIfPresent(Bool.self, forKey: .showPerfOverlay) ?? true
+        colorProfile = (try? c.decodeIfPresent(ColorProfile.self, forKey: .colorProfile)) ?? nil ?? .standard
+        hdTextures = (try? c.decodeIfPresent(Bool.self, forKey: .hdTextures)) ?? nil ?? false
+        showPerfOverlay = (try? c.decodeIfPresent(Bool.self, forKey: .showPerfOverlay)) ?? nil ?? true
     }
 
     func encode(to encoder: Encoder) throws {

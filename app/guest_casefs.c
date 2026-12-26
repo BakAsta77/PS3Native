@@ -49,12 +49,26 @@ static int lookup_component(const char* dir, const char* name,
 
 int ps3native_case_resolve(char* path, size_t cap) {
     if (!path || !*path || cap == 0) return 0;
+    /* Never silently truncate: a path that cannot fit the cache
+     * buffers or the caller's buffer is left exactly as given. */
+    if (strlen(path) >= CASEFS_PATH_MAX || strlen(path) >= cap)
+        return 0;
     if (path_exists(path)) return 0;   /* exact: nothing to do */
 
     pthread_mutex_lock(&g_cache_lock);
     for (int i = 0; i < CASEFS_CACHE; i++) {
         if (g_cache_from[i][0] && strcmp(g_cache_from[i], path) == 0) {
+            if (!path_exists(g_cache_to[i])) {
+                /* Stale entry (file moved/re-cased): drop it and
+                 * re-resolve from disk below. */
+                g_cache_from[i][0] = 0;
+                break;
+            }
             int changed = strcmp(g_cache_to[i], path) != 0;
+            if (strlen(g_cache_to[i]) >= cap) {
+                pthread_mutex_unlock(&g_cache_lock);
+                return 0;
+            }
             snprintf(path, cap, "%s", g_cache_to[i]);
             pthread_mutex_unlock(&g_cache_lock);
             return changed;
@@ -94,13 +108,16 @@ int ps3native_case_resolve(char* path, size_t cap) {
             break;
         }
         size_t bl = strlen(built);
+        size_t need = bl + (bl && built[bl - 1] != '/' ? 1 : 0)
+                      + strlen(real) + 1;
+        if (need > sizeof built) { ok = 0; break; }
         if (bl && built[bl - 1] != '/')
             strncat(built, "/", sizeof built - bl - 1);
         strncat(built, real, sizeof built - strlen(built) - 1);
         if (!slash) break;
         p = slash + 1;
     }
-    if (!ok || !built[0]) return 0;
+    if (!ok || !built[0] || strlen(built) >= cap) return 0;
 
     int changed = strcmp(built, original) != 0;
     if (changed)

@@ -133,7 +133,7 @@ enum TextureFormats {
         log("[tex] \(format) -> ASTC 4x4 transcode plan "
             + "(encoder pending; CPU decode until then)")
         return TextureFormatPlan(
-            metalFormat: MTLPixelFormat(rawValue: 186)!, // astc_4x4_LDR
+            metalFormat: MTLPixelFormat(rawValue: 186) ?? .rgba8Unorm, // astc_4x4_LDR
             needsCPUConversion: true,
             conversion: .astcTranscode(blockWidth: 4, blockHeight: 4),
             note: "DXT transcoded to ASTC 4x4; BC unsupported here"
@@ -188,9 +188,9 @@ enum TextureFormats {
                 switch format {
                 // BC cases are macOS-availability in Swift SDK; raw values
                 // 130/132/134, only reached when GPU reports BC support.
-                case .dxt1: return exact(MTLPixelFormat(rawValue: 130)!)
-                case .dxt3: return exact(MTLPixelFormat(rawValue: 132)!)
-                default: return exact(MTLPixelFormat(rawValue: 134)!)
+                case .dxt1: return exact(MTLPixelFormat(rawValue: 130) ?? fallback)
+                case .dxt3: return exact(MTLPixelFormat(rawValue: 132) ?? fallback)
+                default: return exact(MTLPixelFormat(rawValue: 134) ?? fallback)
                 }
             }
             log("[tex] \(format) BC unsupported on this GPU -> rgba8Unorm (CPU DXT decode)")
@@ -232,7 +232,13 @@ enum TextureFormats {
             log("[tex] descriptor pixelFormat invalid; refusing allocation")
             return false
         }
-        guard descriptor.width > 0, descriptor.height > 0 else {
+        guard descriptor.width > 0, descriptor.height > 0,
+              descriptor.width <= 16384, descriptor.height <= 16384,
+              descriptor.depth >= 1, descriptor.depth <= 2048,
+              descriptor.arrayLength >= 1,
+              descriptor.arrayLength <= 2048,
+              descriptor.mipmapLevelCount >= 1,
+              descriptor.mipmapLevelCount <= 16 else {
             log("[tex] descriptor size \(descriptor.width)x\(descriptor.height); refusing")
             return false
         }
@@ -254,10 +260,15 @@ enum TextureFormats {
         log: (String) -> Void = { _ in }
     ) -> (texture: MTLTexture, plan: TextureFormatPlan)? {
         let plan = plan(for: format, device: device, log: log)
+        guard width >= 1, height >= 1,
+              width <= 16384, height <= 16384 else {
+            log("[tex] makeTexture size \(width)x\(height) refused")
+            return nil
+        }
         let descriptor = MTLTextureDescriptor.texture2DDescriptor(
             pixelFormat: plan.metalFormat,
-            width: max(1, width),
-            height: max(1, height),
+            width: width,
+            height: height,
             mipmapped: false
         )
         descriptor.usage = [.shaderRead, .renderTarget]

@@ -10,11 +10,33 @@ TITLE_ID = re.compile(r"^[A-Z]{4}[0-9]{5}$")
 SHA256 = re.compile(r"^[a-f0-9]{64}$")
 STATUSES = {"research", "boots", "menus", "gameplay", "playable", "complete"}
 FORMATS = {"disc", "psn"}
+COMMIT = re.compile(r"^[0-9a-f]{7,64}$")
+WINDOWS_RESERVED = ({"CON", "PRN", "AUX", "NUL"}
+                    | {f"COM{i}" for i in range(1, 10)}
+                    | {f"LPT{i}" for i in range(1, 10)})
+
+
+def _is_int(value) -> bool:
+    # bool is an int subclass: True must not pass as schemaVersion/abi.
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _safe_rel_path(value) -> bool:
+    if not isinstance(value, str) or not value or "\\" in value:
+        return False
+    parts = value.split("/")
+    return all(part and part not in (".", "..")
+               and part == part.strip() and not part.endswith(".")
+               and part.split(".")[0].upper() not in WINDOWS_RESERVED
+               and not any(ord(ch) < 0x20 for ch in part)
+               for part in parts)
 
 
 def validate(path: Path) -> list[str]:
     errors: list[str] = []
     try:
+        if path.stat().st_size > 1024 * 1024:
+            return ["profile file too large (>1 MiB)"]
         profile = json.loads(path.read_text(encoding="utf-8"))
     except Exception as exc:  # noqa: BLE001 - CLI should report parse failures plainly
         return [f"invalid JSON: {exc}"]
@@ -27,10 +49,18 @@ def validate(path: Path) -> list[str]:
         if key not in profile:
             errors.append(f"missing required field: {key}")
 
-    if profile.get("schemaVersion") != 1:
+    if not _is_int(profile.get("schemaVersion")) \
+            or profile.get("schemaVersion") != 1:
         errors.append("schemaVersion must be 1")
-    if not TITLE_ID.match(str(profile.get("titleId", ""))):
+    if not isinstance(profile.get("titleId"), str) \
+            or not TITLE_ID.match(profile["titleId"]):
         errors.append("titleId must look like BLES00758")
+    for key in ("region", "appVersion"):
+        value = profile.get(key)
+        if not isinstance(value, str) or not value.strip() \
+                or len(value) > 64 \
+                or any(ord(ch) < 0x20 for ch in value):
+            errors.append(f"{key} must be a short non-empty string")
     if profile.get("format") not in FORMATS:
         errors.append(f"format must be one of {sorted(FORMATS)}")
     if profile.get("status") not in STATUSES:
@@ -40,23 +70,46 @@ def validate(path: Path) -> list[str]:
     if not isinstance(executables, list) or not executables:
         errors.append("executables must be a non-empty array")
     else:
+        seen_paths = set()
         for index, executable in enumerate(executables):
             if not isinstance(executable, dict):
                 errors.append(f"executables[{index}] must be an object")
                 continue
-            if not executable.get("path"):
-                errors.append(f"executables[{index}].path is required")
-            if not SHA256.match(str(executable.get("sha256", ""))):
+            if not _safe_rel_path(executable.get("path")):
+                errors.append(
+                    f"executables[{index}].path must be a safe relative "
+                    "path (no absolute, drive, backslash, or .. parts)")
+            elif executable["path"].casefold() in seen_paths:
+                errors.append(f"executables[{index}].path is duplicated")
+            else:
+                seen_paths.add(executable["path"].casefold())
+            if not isinstance(executable.get("sha256"), str) \
+                    or not SHA256.match(executable["sha256"]):
                 errors.append(f"executables[{index}].sha256 must be lowercase SHA-256")
 
     engine = profile.get("engine")
     if not isinstance(engine, dict):
         errors.append("engine must be an object")
     else:
-        if not isinstance(engine.get("abi"), int) or engine["abi"] < 1:
+        if not _is_int(engine.get("abi")) or engine["abi"] < 1:
             errors.append("engine.abi must be a positive integer")
-        if not engine.get("ps3recompCommit"):
-            errors.append("engine.ps3recompCommit is required")
+        if not isinstance(engine.get("ps3recompCommit"), str) \
+                or not COMMIT.match(engine["ps3recompCommit"]):
+            errors.append(
+                "engine.ps3recompCommit must be a hex commit id")
+
+    settings = profile.get("settings")
+    if settings is not None:
+        if not isinstance(settings, dict):
+            errors.append("settings must be an object")
+        else:
+            cap = settings.get("frameCap")
+            if cap is not None and (not _is_int(cap)
+                                    or not 1 <= cap <= 240):
+                errors.append("settings.frameCap must be an int 1..240")
+            res = settings.get("internalResolution")
+            if res is not None and not isinstance(res, str):
+                errors.append("settings.internalResolution must be a string")
 
     return errors
 

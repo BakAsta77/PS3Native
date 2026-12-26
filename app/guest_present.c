@@ -256,7 +256,10 @@ static float half_to_float(u16 hbits)
 {
     u32 sgn = (hbits >> 15) & 1u, exp = (hbits >> 10) & 31u;
     u32 man = hbits & 1023u, f;
-    if (exp == 0)       f = sgn << 31;
+    if (exp == 0) {     /* subnormal half: value = man/1024 * 2^-14 */
+        float v = (float)man / 1024.0f * (1.0f / 16384.0f);
+        return sgn ? -v : v;
+    }
     else if (exp == 31) f = (sgn << 31) | 0x7F800000u | (man << 13);
     else f = (sgn << 31) | ((exp - 15u + 127u) << 23) | (man << 13);
     float out; memcpy(&out, &f, 4); return out;
@@ -371,6 +374,9 @@ static const TexEntry *sampled_texture(const rsx_state *st)
     }
     if (!slot) slot = oldest;
 
+    /* Invalidate before realloc: if a later step fails, the slot
+     * must not keep old tex_w/tex_h over a resized buffer. */
+    slot->valid = 0;
     u8 *rgba = (u8 *)realloc(slot->rgba, (size_t)w * h * 4u);
     if (!rgba) return NULL;
     slot->rgba = rgba;
@@ -462,7 +468,11 @@ static int make_vertex(const rsx_state *st, u32 vi, Vertex *out)
     float invw = 1.0f / clip[3];
     float ndcx = clip[0] * invw, ndcy = clip[1] * invw;
     float ndcz = clip[2] * invw;
-    if (fabsf_(ndcx) > 16.0f || fabsf_(ndcy) > 16.0f) return 0;
+    /* !(x <= limit) also rejects NaN, which would otherwise reach
+     * (long) casts in the rasteriser -- undefined behaviour. */
+    if (!(fabsf_(ndcx) <= 16.0f) || !(fabsf_(ndcy) <= 16.0f) ||
+        !(fabsf_(ndcz) <= 16.0f))
+        return 0;
 
     /* RSX viewport: window = ndc * scale + offset (pixels, y down
      * via negative scale), rescaled when the surface the guest
@@ -484,9 +494,18 @@ static int make_vertex(const rsx_state *st, u32 vi, Vertex *out)
         sy = (-ndcy * 0.5f + 0.5f) * (float)s_p.height;
         sz = ndcz;
     }
+    if (!(fabsf_(sx) <= 32768.0f) || !(fabsf_(sy) <= 32768.0f))
+        return 0;
     out->x = sx; out->y = sy; out->z = sz; out->invw = invw;
     out->r = col[0]; out->g = col[1]; out->b = col[2]; out->a = col[3];
-    out->u = tc[0]; out->v = tc[1];
+    /* Clamp texcoords so u*tex_w can never overflow the (long)
+     * cast in plot_pixel; wrapping makes the clamp invisible. */
+    out->u = tc[0] < -1024.0f ? -1024.0f
+           : (tc[0] > 1024.0f ? 1024.0f : tc[0]);
+    out->v = tc[1] < -1024.0f ? -1024.0f
+           : (tc[1] > 1024.0f ? 1024.0f : tc[1]);
+    if (out->u != out->u) out->u = 0.0f;   /* NaN */
+    if (out->v != out->v) out->v = 0.0f;
     return 1;
 }
 
@@ -798,6 +817,9 @@ static void draw_stream_inner(u32 prim, u32 base, u32 count, IndexFn resolve)
 
 static void draw_stream(u32 prim, u32 base, u32 count, IndexFn resolve)
 {
+    /* A corrupt FIFO count must not wedge the frame thread in a
+     * billions-long vertex loop (pixel budget only caps fill). */
+    if (count > 4194304u) count = 4194304u;
     /* If constant rows 0..3 are not an MVP for this title, every
      * vertex fails the w/NDC gate and the frame stays clear-black.
      * Detect a draw where no vertex survives and retry identity. */

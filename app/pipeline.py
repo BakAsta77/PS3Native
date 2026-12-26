@@ -225,7 +225,11 @@ def _package_ipa(shell_ipa: Path, guest: Path, output: Path,
                     entry.create_system = info.create_system
                     if name == plist_entry:
                         entry.compress_type = zipfile.ZIP_DEFLATED
+                        if info.file_size > 4 * 1024 * 1024:
+                            raise ValueError("shell Info.plist too large")
                         info_plist = plistlib.loads(zin.read(info)) or {}
+                        if not isinstance(info_plist, dict):
+                            raise ValueError("shell Info.plist not a dict")
                         info_plist["CFBundleDisplayName"] = display
                         info_plist["CFBundleName"] = display
                         if icons:
@@ -271,12 +275,15 @@ def _package_ipa(shell_ipa: Path, guest: Path, output: Path,
         except BaseException:
             tmp.unlink(missing_ok=True)
             raise
-    tmp.replace(final)
-    with zipfile.ZipFile(final) as zcheck:
+    with zipfile.ZipFile(tmp) as zcheck:
         names = set(zcheck.namelist())
-        assert guest_entry in names and plist_entry in names
-        if icons:
-            assert all(n in names for n in icon_entries), "icons missing"
+        if guest_entry not in names or plist_entry not in names:
+            tmp.unlink(missing_ok=True)
+            raise ValueError("packaged IPA missing guest/plist entry")
+        if icons and not all(n in names for n in icon_entries):
+            tmp.unlink(missing_ok=True)
+            raise ValueError("packaged IPA missing icon entries")
+    tmp.replace(final)
     log(f"[package] IPA: {final} "
         f"({final.stat().st_size / 2**20:.1f} MiB, guest inside {app}, "
         f"name '{display}', icons {len(icons) or 'engine'})")
@@ -323,8 +330,11 @@ class _State:
         if path.is_file():
             try:
                 saved = json.loads(path.read_text(encoding="utf-8"))
-                if saved.get("fingerprint") == fingerprint:
-                    self.done = saved.get("done", {})
+                if isinstance(saved, dict) and \
+                        saved.get("fingerprint") == fingerprint and \
+                        isinstance(saved.get("done"), dict):
+                    self.done = {k: v for k, v in saved["done"].items()
+                                 if isinstance(v, dict)}
             except (ValueError, OSError):
                 self.done = {}  # corrupt state: redo stages, never crash
 
@@ -351,8 +361,11 @@ def _copy_tree_resumable(src: Path, dst: Path, log,
         if path.is_dir():
             continue
         target = dst / path.relative_to(src)
-        if target.is_file() and target.stat().st_size == path.stat().st_size:
-            continue
+        if target.is_file() and not target.is_symlink():
+            ts, ps = target.stat(), path.stat()
+            if ts.st_size == ps.st_size and \
+                    ts.st_mtime_ns == ps.st_mtime_ns:
+                continue
         target.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(path, target)
         copied += 1
@@ -360,6 +373,8 @@ def _copy_tree_resumable(src: Path, dst: Path, log,
     return copied
 
 def entry_shim(title_id: str = "BLES00758") -> str:
+    if not re.fullmatch(r"[A-Z]{4}[0-9]{5}", title_id or ""):
+        raise ValueError(f"invalid title id for C symbols: {title_id!r}")
     """Generated guest entry: stage2/3 boot.
 
     Runtime init (proven env knobs first -- SPU_INTERP_UNLIFTED=1,
@@ -975,6 +990,131 @@ def _patched_sys_fs(tools_root: Path, lift_dir: Path) -> Path:
     return out
 
 
+def _absolutise_includes(text: str, source_dir: Path) -> str:
+    def absolutise(match):
+        inc = match.group(1)
+        if inc.startswith(("/", ".")):
+            return f'#include "{(source_dir / inc).resolve()}"'
+        return match.group(0)
+    return re.sub(r'#include\s+"([^"]+)"', absolutise, text)
+
+
+def patched_lv2_register_text(original: str, source_dir: Path) -> str:
+    """Mailbox FIFO fix (upstream Bakugan toolkit, MIT): the SPU
+    inbound mailbox is 4-deep hardware FIFO.  The stock handler
+    waited for the single slot to drain before every write, so a
+    two-word MultiStream message (descriptor EA, then command
+    0x39) was split across a worker job boundary; the worker then
+    treated 0x39 as a descriptor EA (MFC GET ea=0x39 size=144,
+    rejected) and never streamed.  Queue up to hardware depth,
+    wait only when full, wake after publish."""
+    start = "        if (spu_channel_has_data(&c->ch_in_mbox)) {"
+    end = "        spu_channel_write(&c->ch_in_mbox, val);\n        spu_ch_wake(c);"
+    if start not in original or end not in original:
+        raise PipelineBlocked(
+            "ps3recomp lv2_register.c changed shape (mailbox anchor "
+            "missing); FIFO mailbox patch needs updating before "
+            "building, refusing to build a guest whose MultiStream "
+            "descriptor messages get split.")
+    head, rest = original.split(start, 1)
+    _old, tail = rest.split(end, 1)
+    fifo = """        /* PS3Native: 4-deep hardware FIFO (see pipeline patch). */
+        {
+            int waited = 0;
+            for (;;) {
+                int queued = 0;
+                SPU_CH_LOCK(&c->ch_in_mbox);
+                if (c->ch_in_mbox.count < 4u) {
+                    c->ch_in_mbox.q[(c->ch_in_mbox.head +
+                                     c->ch_in_mbox.count) %
+                                    SPU_CHANNEL_CAP] = val;
+                    c->ch_in_mbox.value =
+                        c->ch_in_mbox.q[c->ch_in_mbox.head];
+                    c->ch_in_mbox.count++;
+                    queued = 1;
+                }
+                SPU_CH_UNLOCK(&c->ch_in_mbox);
+                if (queued) break;
+                spu_ch_wake(c);
+                if (waited >= 250) {
+                    ctx->gpr[3] =
+                        (uint64_t)(int64_t)(int32_t)CELL_EBUSY;
+                    return (int64_t)(int32_t)CELL_EBUSY;
+                }
+#ifdef _WIN32
+                Sleep(1);
+#else
+                { struct timespec ts = {0, 1000000};
+                  nanosleep(&ts, 0); }
+#endif
+                waited++;
+            }
+        }
+        spu_ch_wake(c);"""
+    return _absolutise_includes(head + fifo + tail, source_dir)
+
+
+def patched_spu_channels_text(original: str, source_dir: Path) -> str:
+    """CPU spin fix (upstream Bakugan toolkit, MIT): the two
+    MultiStream RCHCNT loops retry until a command arrives,
+    pinning a core (226% CPU on device).  Park 2 ms when the
+    inbox is empty at those PCs; other RCHCNT callers unchanged."""
+    anchor = ("        return (uint32_t)ctx->rcv_evt_n + "
+              "ctx->ch_in_mbox.count;           /* readable */")
+    if anchor not in original:
+        raise PipelineBlocked(
+            "ps3recomp spu_channels.c changed shape (RCHCNT anchor "
+            "missing); MultiStream park patch needs updating.")
+    park = """        /* PS3Native: park MultiStream RCHCNT retry loops. */
+        if (ctx->image_id == 1 && ctx->ch_in_mbox.count == 0 &&
+            ctx->rcv_evt_n == 0 &&
+            ((ctx->pc & 0x3FFFFu) == 0x1764u ||
+             (ctx->pc & 0x3FFFFu) == 0x112E0u)) {
+#ifndef _WIN32
+            struct timespec ts = {0, 2000000};
+            nanosleep(&ts, 0);
+#endif
+        }
+""" + anchor
+    return _absolutise_includes(original.replace(anchor, park, 1),
+                                 source_dir)
+
+
+# Runtime sources replaced by pipeline-patched copies (name -> fn).
+PATCHED_RUNTIME = {
+    "sys_fs.c": ("runtime/syscalls/sys_fs.c", None),  # special-cased
+    "lv2_register.c": ("runtime/syscalls/lv2_register.c",
+                       patched_lv2_register_text),
+    "spu_channels.c": ("runtime/spu/spu_channels.c",
+                       patched_spu_channels_text),
+}
+
+
+def _patched_runtime_sources(tools_root: Path, lift_dir: Path,
+                             runtime_srcs: list[Path]) -> list[Path]:
+    out = []
+    for src in runtime_srcs:
+        spec = PATCHED_RUNTIME.get(src.name)
+        if spec is None:
+            out.append(src)
+            continue
+        rel, fn = spec
+        orig = tools_root / rel
+        if fn is None:
+            out.append(_patched_sys_fs(tools_root, lift_dir))
+            continue
+        if not orig.is_file():
+            raise PipelineBlocked(
+                f"ps3recomp {rel} missing under {tools_root}; "
+                "bundle the pinned ps3recomp checkout, then Build.")
+        patched = lift_dir / f"ps3native_{src.name}"
+        _write_if_changed(patched, fn(
+            orig.read_text(encoding="utf-8", errors="replace"),
+            orig.parent))
+        out.append(patched)
+    return out
+
+
 def _guest_sources(recompiled: Path, spu_dir: Path, lift_dir: Path,
                    title_id: str = "BLES00758") -> list[Path]:
     """All guest sources: PPU chunks + HLE NIDs + lifted SPU images
@@ -1175,18 +1315,20 @@ def build_game(iso: Path, profile_path: Path, work_dir: Path,
             "app/tools/ps3recomp or set PS3NATIVE_PS3RECOMP, then run "
             "Build again — completed stages will be skipped.")
     runtime_srcs = runtime_link.runtime_sources(tools_root)
-    patched_fs = _patched_sys_fs(tools_root, lift_dir)
-    runtime_srcs = [patched_fs if src.name == "sys_fs.c" else src
-                    for src in runtime_srcs]
+    runtime_srcs = _patched_runtime_sources(
+        tools_root, lift_dir, runtime_srcs)
     sdl_shim = APP_DIR / "stubs" / "sdl_shim.c"
     all_sources = sources + runtime_srcs + ([sdl_shim] if sdl_shim.is_file() else [])
     newest_src = max(s.stat().st_mtime for s in all_sources)
     src_fingerprint = "|".join(
-        f"{s.name}:{s.stat().st_size}" for s in all_sources)
+        f"{s}:{s.stat().st_size}:{s.stat().st_mtime_ns}"
+        for s in all_sources)
     # Generated halt stubs: same stub count = same size even if the
     # missing set changed, so cover content, not just name:size.
-    src_fingerprint += "|sysfs:" + hashlib.sha256(
-        patched_fs.read_bytes()).hexdigest()
+    for patched in runtime_srcs:
+        if patched.name.startswith("ps3native_"):
+            src_fingerprint += f"|{patched.name}:" + hashlib.sha256(
+                patched.read_bytes()).hexdigest()
     halt = lift_dir / "ps3native_halt_stubs.cpp"
     if halt.is_file():
         src_fingerprint += "|halt:" + hashlib.sha256(

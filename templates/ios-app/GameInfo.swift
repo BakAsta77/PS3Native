@@ -106,7 +106,13 @@ final class GameInfoLoader: ObservableObject {
             guard sfo != nil || icon != nil else { continue }
 
             var fields: [String: String] = [:]
-            if let sfo, let data = try? Data(contentsOf: sfo) {
+            // PARAM.SFO is ~2 KiB; never load an unbounded file
+            // that happens to carry the name into memory.
+            if let sfo,
+               let size = (try? fm.attributesOfItem(atPath: sfo.path))?[
+                   .size] as? NSNumber,
+               size.int64Value <= 16 * 1024 * 1024,
+               let data = try? Data(contentsOf: sfo) {
                 fields = ParamSFO.parse(data)
             }
             let hero = firstExisting(

@@ -11,6 +11,8 @@ from __future__ import annotations
 import ctypes
 import json
 import os
+import re
+import shlex
 import shutil
 import subprocess
 import time
@@ -56,7 +58,7 @@ def doctor() -> dict:
 
 
 def _run(argv: list[str], log, cancel_token=None) -> None:
-    log("$ " + " ".join(argv))
+    log("$ " + shlex.join(argv))
     if cancel_token is not None:
         proc = cancel_token.run(argv)
     else:
@@ -116,6 +118,34 @@ def compile_guest(sources: list[Path], out_dylib: Path,
     matches, so resumes only rebuild what changed."""
     if cancel_token is not None:
         cancel_token.check()
+    # Flag-injection guards: opt/min_ios/source_flags reach clang
+    # argv directly; an opt like "-Xclang" + plugin or a source flag
+    # like "-o<path>" must never be honoured from config/profile data.
+    if opt not in ("-O0", "-O1", "-O2", "-O3", "-Os", "-Oz"):
+        raise ValueError(f"compile_guest: unsupported opt {opt!r}")
+    if not re.fullmatch(r"\d+\.\d+", str(min_ios)):
+        raise ValueError(f"compile_guest: bad min_ios {min_ios!r}")
+    for flags_for_src in (source_flags or {}).values():
+        for flag in flags_for_src:
+            if not re.fullmatch(
+                    r"-D[A-Za-z_]\w*(=[A-Za-z0-9_.\-+/]*)?"
+                    r"|-U[A-Za-z_]\w*"
+                    r"|-std=(c|gnu)(\+\+)?[0-9a-z]+"
+                    r"|-f(no-)?[a-z0-9][a-z0-9-]*", str(flag)):
+                raise ValueError(
+                    f"compile_guest: unsupported source flag {flag!r}")
+    # Dedupe (same TU twice = duplicate symbols at link) and make
+    # every path absolute so a source/object named "-something"
+    # can never be parsed as a clang/lld flag.
+    seen_src: set = set()
+    unique_sources = []
+    for src in sources:
+        resolved = Path(src).resolve()
+        if resolved not in seen_src:
+            seen_src.add(resolved)
+            unique_sources.append(resolved)
+    sources = unique_sources
+    out_dylib = Path(out_dylib).resolve()
     if not sources:
         raise ValueError("compile_guest: no sources given")
     missing = [str(s) for s in sources if not Path(s).is_file()]
@@ -126,11 +156,17 @@ def compile_guest(sources: list[Path], out_dylib: Path,
         raise RuntimeError(info["hint"])
     if jobs is None:
         jobs = auto_jobs()
-    jobs = max(int(jobs), 1)
+    if isinstance(jobs, bool):
+        raise ValueError("compile_guest: jobs must be an int")
+    jobs = min(max(int(jobs), 1), 64)
     out_dylib.parent.mkdir(parents=True, exist_ok=True)
     obj_dir = out_dylib.parent / "obj"
     obj_dir.mkdir(parents=True, exist_ok=True)
-    includes = [f"-I{APP_DIR / 'stubs' / 'include'}"] + [f"-I{d}" for d in (include_dirs or [])]
+    includes = [f"-I{APP_DIR / 'stubs' / 'include'}"] + [
+        f"-I{Path(d).resolve()}" for d in (include_dirs or [])]
+    missing_stubs = [str(t) for t in STUBS if not t.is_file()]
+    if missing_stubs:
+        raise RuntimeError(f"guest stub libraries missing: {missing_stubs}")
     # Lifted guest code uses no exceptions/RTTI (verified syntax-
     # check on real PPU/SPU chunks); -w silences warning spam.
     flags = ["-target", f"arm64-apple-ios{min_ios}", opt,
@@ -144,22 +180,32 @@ def compile_guest(sources: list[Path], out_dylib: Path,
         stamp = json.loads(stamp_path.read_text(encoding="utf-8"))
     except Exception:
         stamp = {}
+    if not isinstance(stamp, dict) \
+            or not isinstance(stamp.get("entries"), dict) \
+            or not isinstance(stamp.get("flags"), list):
+        stamp = {"entries": {}, "flags": []}
     core_flags = [f for f in flags if not f.startswith("-I")]
-    entries = stamp.get("entries", {}) if [f for f in stamp.get("flags", []) if not f.startswith("-I")] == core_flags else {}
+    entries = stamp["entries"] if [f for f in stamp["flags"] if isinstance(f, str) and not f.startswith("-I")] == core_flags else {}
 
     # Per-source extra flags (runtime defines, SPU musttail): kept out
     # of core_flags so adding runtime sources does not invalidate the
     # cached lifted-guest objects; each stamp entry records its own.
-    extra = {str(Path(k)): list(v) for k, v in (source_flags or {}).items()}
+    extra = {str(Path(k).resolve()): list(v)
+             for k, v in (source_flags or {}).items()}
     plan = []  # (index, src, obj, cached)
     for index, src in enumerate(sources):
         obj = obj_dir / f"{index:04d}-{src.stem}.o"
         st = src.stat()
         entry = entries.get(obj.name, {})
+        # Cache identity is the source itself (resolved path +
+        # size + mtime_ns), not just index/stem: swapping in a
+        # different same-stem source of the same size/mtime used
+        # to reuse the wrong object.
         cached = (obj.is_file() and obj.stat().st_size > 0
-                  and obj.stat().st_mtime >= st.st_mtime
+                  and entry.get("obj_size") == obj.stat().st_size
+                  and entry.get("src") == str(Path(src))
                   and entry.get("size") == st.st_size
-                  and entry.get("mtime") == st.st_mtime
+                  and entry.get("mtime_ns") == st.st_mtime_ns
                   and entry.get("extra", []) == extra.get(str(Path(src)), []))
         plan.append((index, Path(src), obj, cached))
     todo = [item for item in plan if not item[3]]
@@ -187,30 +233,41 @@ def compile_guest(sources: list[Path], out_dylib: Path,
                 tail = (proc.stderr or proc.stdout or "").strip()[-4000:]
                 raise RuntimeError(
                     f"compile failed ({proc.returncode}): {src.name}\n{tail}")
-            st = src.stat()
-            entries[obj.name] = {"size": st.st_size, "mtime": st.st_mtime,
-                                 "extra": extra.get(str(src), [])}
             return item
 
-        with ThreadPoolExecutor(max_workers=min(jobs, len(todo))) as pool:
-            futures = {pool.submit(build_one, item): item for item in todo}
-            try:
-                for fut in as_completed(futures):
-                    index, src, obj, _ = fut.result()  # raises on first error
-                    done_count += 1
-                    st = src.stat()
-                    entries[obj.name] = {"size": st.st_size, "mtime": st.st_mtime,
-                                 "extra": extra.get(str(src), [])}
-                    log(f"[compile] \u2713 {index + 1}/{len(sources)} "
-                        f"{src.name} ({time.monotonic() - started:.0f}s)")
-            except BaseException:
-                for fut in futures:
-                    fut.cancel()  # pending chunks never start; running finish
-                raise
-            finally:
-                stamp_path.write_text(json.dumps(
-                    {"flags": flags, "entries": entries}, indent=2),
-                    encoding="utf-8")
+        try:
+            with ThreadPoolExecutor(
+                    max_workers=min(jobs, len(todo))) as pool:
+                futures = {pool.submit(build_one, item): item
+                           for item in todo}
+                try:
+                    for fut in as_completed(futures):
+                        index, src, obj, _ = fut.result()
+                        done_count += 1
+                        st = src.stat()
+                        # Entries mutated only on this thread, so
+                        # the stamp write below never races a worker.
+                        entries[obj.name] = {
+                            "src": str(src), "size": st.st_size,
+                            "mtime_ns": st.st_mtime_ns,
+                            "obj_size": obj.stat().st_size,
+                            "extra": extra.get(str(src), [])}
+                        log(f"[compile] \u2713 {index + 1}/"
+                            f"{len(sources)} {src.name} "
+                            f"({time.monotonic() - started:.0f}s)")
+                except BaseException:
+                    for fut in futures:
+                        fut.cancel()  # pending never start
+                    raise
+        finally:
+            # Persist completed chunks even on cancel/failure so a
+            # resume skips them; atomic replace so a crash mid-write
+            # cannot corrupt the cache index.
+            stamp_tmp = stamp_path.with_suffix(".tmp")
+            stamp_tmp.write_text(json.dumps(
+                {"flags": flags, "entries": entries}, indent=2),
+                encoding="utf-8")
+            stamp_tmp.replace(stamp_path)
     lld = info["lld"]
     argv = ([] if "ld64" in Path(lld).name else ["-flavor", "darwin"])
     argv = [lld, *argv, "-dylib", "-arch", "arm64",

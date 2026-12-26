@@ -37,6 +37,9 @@ final class PerfStats: ObservableObject {
     private var lastCPUSeconds: Double = 0
     private var gpuEMA: Double = 0
     private var presentEMA: Double = 0
+    // recordGPU/recordPresent arrive on arbitrary queues while
+    // sample() reads on the main run loop.
+    private let emaLock = NSLock()
 
     private init() {}
 
@@ -75,10 +78,16 @@ final class PerfStats: ObservableObject {
         // (flip clock ticks even when no new frame is published).
         let counter = guest?.frameCounterValue() ?? 0
         let flips = guest?.guestFlips ?? 0
-        if counter > 0 || lastFrameCounter > 0 {
-            fps = Double(counter &- lastFrameCounter) / dt
+        // A guest restart resets counters; the unsigned delta would
+        // read as an astronomical FPS spike for one sample.
+        if counter >= lastFrameCounter,
+           counter - lastFrameCounter <= UInt64(dt * 1000) + 60 {
+            fps = Double(counter - lastFrameCounter) / dt
+        } else if counter == 0, flips >= lastFlips,
+                  flips - lastFlips <= UInt32(dt * 1000) + 60 {
+            fps = Double(flips - lastFlips) / dt
         } else {
-            fps = Double(flips &- lastFlips) / dt
+            fps = 0
         }
         lastFrameCounter = counter
         lastFlips = flips
@@ -87,8 +96,10 @@ final class PerfStats: ObservableObject {
             cpuPercent = max(0, (cpu - lastCPUSeconds) / dt * 100)
             lastCPUSeconds = cpu
         }
+        emaLock.lock()
         gpuMilliseconds = gpuEMA
         presentMilliseconds = presentEMA
+        emaLock.unlock()
         lastSampleTime = now
     }
 
@@ -96,15 +107,19 @@ final class PerfStats: ObservableObject {
     /// handler (arbitrary queue): EMA of real GPU blit time.
     func recordGPU(milliseconds: Double) {
         guard milliseconds.isFinite, milliseconds >= 0 else { return }
+        emaLock.lock()
         gpuEMA = gpuEMA == 0 ? milliseconds
             : gpuEMA * 0.85 + milliseconds * 0.15
+        emaLock.unlock()
     }
 
     /// CPU-side present cost (upload + encode) measured in draw().
     func recordPresent(milliseconds: Double) {
         guard milliseconds.isFinite, milliseconds >= 0 else { return }
+        emaLock.lock()
         presentEMA = presentEMA == 0 ? milliseconds
             : presentEMA * 0.85 + milliseconds * 0.15
+        emaLock.unlock()
     }
 
     /// Process user+system CPU seconds via getrusage.

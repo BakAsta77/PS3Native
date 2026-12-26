@@ -89,11 +89,23 @@ final class HostBridge: ObservableObject {
         func u32(_ off: Int) -> UInt32 {
             p.load(fromByteOffset: off, as: UInt32.self)
         }
+        // Every offset/capacity the shell will dereference must lie
+        // inside the declared struct: a mismatched guest build must
+        // fail attach, not write pad/audio state out of bounds.
+        let structSize = UInt64(u32(Off.structSize))
+        let padEnd = UInt64(u32(Off.padOffset)) + UInt64(Off.padStride)
+        let ringEnd = UInt64(u32(Off.ringOffset))
+            + UInt64(u32(Off.ringCapacity)) * 8  // stereo float32
         guard u32(Off.magic) == Self.magic,
               u32(Off.version) == Self.version,
-              u32(Off.structSize) > UInt32(Off.ringOffset),
+              structSize > UInt64(Off.ringOffset) + 4,
               u32(Off.ringCapacity) > 0,
-              u32(Off.ringCapacity) & (u32(Off.ringCapacity) - 1) == 0
+              u32(Off.ringCapacity) <= 1_048_576,
+              u32(Off.ringCapacity) & (u32(Off.ringCapacity) - 1) == 0,
+              u32(Off.padOffset) % 4 == 0,
+              u32(Off.ringOffset) % 4 == 0,
+              padEnd <= structSize,
+              ringEnd <= structSize
         else {
             log?("host bridge: version/layout mismatch "
                  + "(magic \(String(u32(Off.magic), radix: 16)), "
@@ -225,11 +237,13 @@ final class HostBridge: ObservableObject {
     }
 
     private static func axis(_ v: Float) -> Int16 {
+        guard v.isFinite else { return 0 }
         let clamped = max(-1, min(1, v))
         return Int16(clamped * 32767)
     }
     private static func trigger(_ v: Float) -> Int16 {
-        Int16(max(0, min(1, v)) * 32767)
+        guard v.isFinite else { return 0 }
+        return Int16(max(0, min(1, v)) * 32767)
     }
 
     // MARK: - Rumble (guest command -> phone haptics)
@@ -243,7 +257,7 @@ final class HostBridge: ObservableObject {
         guard strength > 0, load(Off.rumbleMs) > 0 else { return }
         // cellPad renews held rumble periodically, so one impact
         // per command reads as continuous buzz on device.
-        haptics.impactOccurred(intensity: CGFloat(strength) / 65535)
+        haptics.impactOccurred(intensity: min(1, CGFloat(strength) / 65535))
         haptics.prepare()
     }
 
