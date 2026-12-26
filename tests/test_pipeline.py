@@ -180,13 +180,57 @@ class GuestSourcesTests(unittest.TestCase):
             names = [s.name for s in srcs]
             self.assertEqual(names, ["ppu_recomp_000.cpp", "ppu_hle_nids.cpp",
                                      "spu_recomp.c", "spu_workloads.c",
-                                     "ps3native_entry.c"])
-            shim = srcs[-1].read_text(encoding="utf-8")
+                                     "ps3native_entry.c",
+                                     "ps3native_halt_stubs.cpp"])
+            shim = srcs[-2].read_text(encoding="utf-8")
             self.assertIn("ps3native_guest_entry", shim)
-            # second call does not rewrite shim (mtime stable for cache)
-            mtime = srcs[-1].stat().st_mtime
+            # no ppu_recomp.h -> halt file exists but stubs nothing
+            self.assertIn("No missing lifted functions",
+                          srcs[-1].read_text(encoding="utf-8"))
+            # second call does not rewrite generated files (cache-stable)
+            mtimes = [s.stat().st_mtime for s in srcs[-2:]]
             pipeline._guest_sources(root / "recompiled", root / "spu", root)
-            self.assertEqual(srcs[-1].stat().st_mtime, mtime)
+            self.assertEqual([s.stat().st_mtime for s in srcs[-2:]], mtimes)
+
+    def test_halt_stubs_for_declared_but_undefined_funcs(self):
+        # Device 2026-12-26: dlopen died on func_0055F05C, declared
+        # /* external */ in ppu_recomp.h, defined in no chunk.
+        import pipeline
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            rec = root / "recompiled"
+            rec.mkdir()
+            (rec / "ppu_recomp.h").write_text(
+                "struct ppu_context;\n"
+                "void func_00010230(ppu_context* ctx);\n"
+                "void func_0055F05C(ppu_context* ctx); /* external */\n"
+                "void func_00560150(ppu_context* ctx); /* external */\n"
+                "/* comment cites func_0041CF98 from another title */\n")
+            (rec / "ppu_recomp_000.cpp").write_text(
+                "struct ppu_context {};\n"
+                "void func_00010230(ppu_context* ctx) { (void)ctx; }\n"
+                "void caller(ppu_context* ctx) { func_0055F05C(ctx); }\n")
+            srcs = pipeline._guest_sources(rec, root / "spu", root)
+            halt = srcs[-1]
+            self.assertEqual(halt.name, "ps3native_halt_stubs.cpp")
+            text = halt.read_text(encoding="utf-8")
+            # missing funcs stubbed as traps, defined/comment ones not
+            self.assertIn("void func_0055F05C(ppu_context*)", text)
+            self.assertIn("void func_00560150(ppu_context*)", text)
+            self.assertNotIn("void func_00010230(ppu_context*)", text)
+            self.assertNotIn("func_0041CF98", text)
+            self.assertIn("abort();", text)
+            self.assertIn("0x0055F05C", text)
+            # cache-stable: unchanged missing set -> no rewrite
+            mtime = halt.stat().st_mtime
+            pipeline._guest_sources(rec, root / "spu", root)
+            self.assertEqual(halt.stat().st_mtime, mtime)
+            # defining the func later removes its stub (content change)
+            with (rec / "ppu_recomp_000.cpp").open("a") as fh:
+                fh.write("void func_0055F05C(ppu_context* ctx) {}\n")
+            pipeline._guest_sources(rec, root / "spu", root)
+            self.assertNotIn("void func_0055F05C(ppu_context*)",
+                             halt.read_text(encoding="utf-8"))
 
 
 def make_shell_ipa(path: Path, guest: bytes | None = None) -> None:
