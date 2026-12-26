@@ -147,6 +147,102 @@ def tool_status() -> list[tuple[str, bool, str]]:
     ]
 
 
+# --- anti-aliased stage nodes -----------------------------------------
+# Tk canvas ovals are aliased (jagged circles). Nodes are rendered in
+# pure Python at 4x supersampling with distance-based coverage, then
+# handed to a PhotoImage. Stdlib only -- no PIL needed on Windows.
+_NODE_SS = 4          # supersampling factor
+_NODE_SIZE = 34       # final node diameter+padding, px
+_DIGITS = {           # 3x5 bitmap digits for pending nodes
+    "1": ("010", "110", "010", "010", "111"),
+    "2": ("111", "001", "111", "100", "111"),
+    "3": ("111", "001", "111", "001", "111"),
+    "4": ("101", "101", "111", "001", "001"),
+    "5": ("111", "100", "111", "001", "111"),
+    "6": ("111", "100", "111", "101", "111"),
+    "7": ("111", "001", "010", "010", "010"),
+}
+
+
+def _rgb(hexcol: str) -> tuple[int, int, int]:
+    h = hexcol.lstrip("#")
+    return int(h[0:2], 16), int(h[2:4], 16), int(h[4:6], 16)
+
+
+def _seg_dist(px, py, ax, ay, bx, by) -> float:
+    """Distance from point to segment, for check-mark strokes."""
+    dx, dy = bx - ax, by - ay
+    t = max(0.0, min(1.0, ((px - ax) * dx + (py - ay) * dy)
+                     / (dx * dx + dy * dy or 1.0)))
+    return ((px - (ax + t * dx)) ** 2 + (py - (ay + t * dy)) ** 2) ** 0.5
+
+
+def _glyph_hit(glyph: str, x: float, y: float) -> bool:
+    """x,y in node space, centre 0,0, radius 1. Glyph shapes."""
+    if glyph == "check":
+        return (_seg_dist(x, y, -0.42, 0.02, -0.13, 0.34) < 0.13
+                or _seg_dist(x, y, -0.13, 0.34, 0.46, -0.36) < 0.13)
+    if glyph == "dot":
+        return x * x + y * y < 0.30 ** 2
+    if glyph == "bang":
+        return (abs(x) < 0.09 and -0.42 < y < 0.12) or \
+            (x * x + (y - 0.34) ** 2 < 0.10 ** 2)
+    rows = _DIGITS.get(glyph)
+    if rows:  # bitmap digit, scaled to ~0.55 of radius tall
+        col = int((x / 0.50 + 0.5) * 3)
+        row = int((y / 0.80 + 0.5) * 5)
+        return 0 <= col < 3 and 0 <= row < 5 and rows[row][col] == "1"
+    return False
+
+
+def node_colours(state: str, pulse_on: bool = True):
+    """(fill, ring, glyph_colour, glyph_kind) per tracker state."""
+    if state == "done":
+        return ACCENT, ACCENT, ACCENT_INK, "check"
+    if state == "active":
+        return (ACCENT if pulse_on else CARD), ACCENT, \
+            (ACCENT_INK if pulse_on else ACCENT), "dot"
+    if state == "blocked":
+        return RED, RED, "#1a0505", "bang"
+    return CARD, BORDER, FAINT, None  # glyph = stage number
+
+
+def render_node_rows(state: str, index: int, pulse_on: bool = True,
+                     size: int = _NODE_SIZE,
+                     ss: int = _NODE_SS) -> list[list[str]]:
+    """Supersampled AA node as rows of #rrggbb, blended over CARD."""
+    fill, ring, gcol, glyph = node_colours(state, pulse_on)
+    glyph = glyph or str(index + 1)
+    bg, fill_c, ring_c, glyph_c = (_rgb(CARD), _rgb(fill),
+                                   _rgb(ring), _rgb(gcol))
+    half = size / 2.0
+    r_out = half - 2.0            # outer ring radius
+    r_in = r_out - 2.0            # ring thickness 2px
+    rows: list[list[str]] = []
+    for py in range(size):
+        row = []
+        for px in range(size):
+            acc = [0.0, 0.0, 0.0]
+            for sy in range(ss):
+                for sx in range(ss):
+                    x = px + (sx + 0.5) / ss - half
+                    y = py + (sy + 0.5) / ss - half
+                    d = (x * x + y * y) ** 0.5
+                    if d > r_out:
+                        c = bg
+                    elif d > r_in:
+                        c = ring_c
+                    elif _glyph_hit(glyph, x / r_in, y / r_in):
+                        c = glyph_c
+                    else:
+                        c = fill_c
+                    acc[0] += c[0]; acc[1] += c[1]; acc[2] += c[2]
+            n = ss * ss
+            row.append("#%02x%02x%02x" % tuple(round(a / n) for a in acc))
+        rows.append(row)
+    return rows
+
+
 def run_cli(argv: list[str]) -> int:
     if argv and argv[0] == "doctor":
         print(json.dumps(guest_build.doctor(), indent=2))
@@ -299,7 +395,6 @@ def gui() -> int:
     secondary = []
     for label, sub in [
             ("Inspect PS3 ISO", "Verify title, files and hashes"),
-            ("Build demo guest.dylib", "Prove clang + lld on this machine"),
             ("Check tools", "Python, LLVM and Node readiness")]:
         b = tk.Button(left, text=f"{label}\n{sub}", relief="flat",
                       cursor="hand2", font=F(11, "bold"), bg=CARD, fg=TEXT,
@@ -325,6 +420,8 @@ def gui() -> int:
                       highlightthickness=0)
     track.pack(fill="x", padx=12, pady=(0, 8))
 
+    node_images: dict = {}
+
     def draw_tracker(_e=None):
         track.delete("all")
         w = track.winfo_width()
@@ -338,22 +435,17 @@ def gui() -> int:
             state = tracker.states[stage]
             if i < n - 1:  # connector
                 done = state == "done"
-                track.create_line(cx + 16, cy, cx + step - 16, cy,
+                track.create_line(cx + 18, cy, cx + step - 18, cy,
                                   fill=ACCENT if done else BORDER,
                                   width=2)
-            if state == "done":
-                fill, ring, glyph, gcol = ACCENT, ACCENT, "✓", ACCENT_INK
-            elif state == "active":
-                fill = ACCENT if pulse["on"] else CARD
-                ring, glyph, gcol = ACCENT, "●", ACCENT_INK if pulse["on"] else ACCENT
-            elif state == "blocked":
-                fill, ring, glyph, gcol = RED, RED, "!", "#1a0505"
-            else:
-                fill, ring, glyph, gcol = CARD, BORDER, str(i + 1), FAINT
-            track.create_oval(cx - 15, cy - 15, cx + 15, cy + 15,
-                              fill=fill, outline=ring, width=2)
-            track.create_text(cx, cy, text=glyph, font=F(11, "bold"),
-                              fill=gcol)
+            # Supersampled AA node image (canvas ovals are jagged).
+            key = (state, i, pulse["on"])
+            img = node_images.get(key)
+            if img is None:
+                img = tk.PhotoImage(width=_NODE_SIZE, height=_NODE_SIZE)
+                img.put(render_node_rows(state, i, pulse["on"]))
+                node_images[key] = img  # keep ref: Tk images GC away
+            track.create_image(cx, cy, image=img)
             track.create_text(cx, cy + 30, text=STAGE_LABELS[stage],
                               font=F(9, "bold" if state in
                                      ("active", "blocked") else "normal"),
@@ -466,12 +558,6 @@ def gui() -> int:
     def do_doctor() -> None:
         say(json.dumps(guest_build.doctor(), indent=2))
 
-    def do_demo() -> None:
-        out = APP_DIR / "output" / "guest.dylib"
-        guest_build.compile_guest([APP_DIR / "demo" / "guest_demo.c"], out, log=say)
-        say("Demo guest.dylib built. This proves clang+lld → arm64 iOS dylib "
-            "on this machine, no Apple SDK.")
-
     def pick_iso():
         return filedialog.askopenfilename(
             title="Choose decrypted PS3 ISO",
@@ -510,8 +596,7 @@ def gui() -> int:
     build_btn.configure(command=do_build_game)
     drop.bind("<Button-1>", lambda _e: do_build_game())
     secondary[0].configure(command=do_inspect_iso)
-    secondary[1].configure(command=lambda: work(do_demo, "Building demo…"))
-    secondary[2].configure(command=lambda: work(do_doctor, "Checking tools…"))
+    secondary[1].configure(command=lambda: work(do_doctor, "Checking tools…"))
 
     say("Welcome. Build game from ISO runs inspect → extract → verify → "
         "decrypt → lift → compile → package (resumable).")

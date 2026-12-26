@@ -105,3 +105,20 @@ class ToolStatusTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class NodeRenderTests(unittest.TestCase):
+    def test_rows_shape_and_aa_edge(self):
+        rows = app.render_node_rows("done", 0)
+        self.assertEqual((len(rows), len(rows[0])),
+                         (app._NODE_SIZE, app._NODE_SIZE))
+        # Anti-aliasing: edge row must contain blended intermediate
+        # colours, not only pure card/accent (aliased oval would).
+        flat = {c for row in rows for c in row}
+        self.assertGreater(len(flat), 4)
+        self.assertIn(app.CARD, flat)
+
+    def test_each_state_renders(self):
+        for state in ("pending", "active", "done", "blocked"):
+            rows = app.render_node_rows(state, 3, pulse_on=False)
+            self.assertEqual(len(rows), app._NODE_SIZE)
