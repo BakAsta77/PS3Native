@@ -51,3 +51,11 @@ builder code; prototype decision pending.
 - Guest C++ compile time/memory on user PCs (Bakugan ~660 MB source).
 - .tbd stub completeness for guest imports (malloc/memcpy/libc++ etc).
 - plumesign/Impactor bundling licenses + anisette login reliability.
+
+## Update (Banana, 2026-12-26): no signing tool in our app
+
+External signing apps already do this better (Impactor, Sideloadly,
+AltStore/SideStore, ESign). PS3Native builder only outputs the unsigned
+shell IPA / guest dylib + data folder; user signs with their preferred
+external app. This removes anisette login, Apple ID handling, and
+Impactor/plumesign bundling licenses from our scope entirely.
