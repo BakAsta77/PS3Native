@@ -13,6 +13,7 @@ functions so it is unit-testable without a display.
 from __future__ import annotations
 
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -319,18 +320,45 @@ PANELS = {  # x0, y0, x1, y1 in design space
 PANEL_R = 28
 
 
-def _base_colour(x, y):
+def compute_layout(w, h):
+    """Responsive design space filling the whole window (no letterbox).
+
+    Wide windows grow design width (hero stretches, right column
+    anchors right); tall windows grow design height (log stretches).
+    Returns (scale, design_w, design_h, panels dict)."""
+    if w / h >= DESIGN_W / DESIGN_H:
+        scale = h / DESIGN_H
+        dw, dh = w / scale, float(DESIGN_H)
+    else:
+        scale = w / DESIGN_W
+        dw, dh = float(DESIGN_W), h / scale
+    pipe_x = dw - 518
+    panels = {
+        "hero": (42, 88, pipe_x - 22, 500),
+        "pipe": (pipe_x, 88, dw - 42, 330),
+        "tools": (pipe_x, 346, dw - 42, 500),
+        "log": (42, 516, dw - 42, dh - 78),
+    }
+    return scale, dw, dh, panels
+
+
+# current scene config (updated by layout on resize)
+_SCENE = {"w": float(DESIGN_W), "h": float(DESIGN_H), "panels": PANELS}
+
+
+def _base_colour(x, y, dw=None, dh=None):
     """After-dark base + gold glows at design-space point x, y."""
-    u, v = x / DESIGN_W, y / DESIGN_H
+    dw = dw or _SCENE["w"]; dh = dh or _SCENE["h"]
+    u, v = x / dw, y / dh
     t = min(1.0, u * 0.5 + v * 0.8)
     c1, c2, c3 = (7, 8, 15), (23, 16, 28), (28, 18, 6)
     base = _blend(c1, c2, t * 1.7) if t < 0.55 else \
         _blend(c2, c3, (t - 0.55) / 0.45)
     # gold glow top-right (mockup signature), amber bottom-left
-    d2 = ((x - 1160) / 780.0) ** 2 + ((y + 90) / 780.0) ** 2
+    d2 = ((x - (dw - 120)) / 780.0) ** 2 + ((y + 90) / 780.0) ** 2
     if d2 < 1.0:
         base = _blend(base, (168, 124, 46), (1.0 - d2) ** 1.4 * 0.66)
-    d2 = ((x + 70) / 680.0) ** 2 + ((y - 870) / 680.0) ** 2
+    d2 = ((x + 70) / 680.0) ** 2 + ((y - (dh + 70)) / 680.0) ** 2
     if d2 < 1.0:
         base = _blend(base, (122, 77, 20), (1.0 - d2) ** 1.4 * 0.55)
     return base
@@ -349,7 +377,7 @@ def _panel_sdf(x, y, rect, r=PANEL_R):
 def scene_colour(x, y):
     """Final background colour at design point: glow + glass panels."""
     base = _base_colour(x, y)
-    for rect in PANELS.values():
+    for name, rect in _SCENE["panels"].items():
         if rect[0] - 2 <= x <= rect[2] + 2 and \
                 rect[1] - 2 <= y <= rect[3] + 2:
             d = _panel_sdf(x, y, rect)
@@ -359,7 +387,7 @@ def scene_colour(x, y):
                 v = (y - rect[1]) / max(rect[3] - rect[1], 1)
                 glass = _blend(base, (255, 242, 216), 0.11 - 0.06 * v)
                 glass = _blend(glass, (10, 8, 14), 0.10)
-                if rect[1] == 516:  # log panel: near-uniform glass
+                if name == "log":  # log panel: near-uniform glass
                     glass = _blend(glass, (51, 41, 29), 0.62)
                 # specular falloff inside top edge (light from above)
                 top = y - rect[1]
@@ -395,29 +423,30 @@ _NOISE_TILE = [[_rng.randint(-2, 2) for _ in range(256)]
                for _ in range(256)]
 
 
-SCENE_VERSION = 2
+SCENE_VERSION = 3
 
 
 def _scene_bytes(w, h):
     """Scene RGB bytes at w x h. Inlined scene_colour, glow LUT,
     panel SDF only near corners; no hex-string round-trip."""
-    sx, sy = DESIGN_W / w, DESIGN_H / h
-    panels = list(PANELS.values())
+    dw, dh = _SCENE["w"], _SCENE["h"]
+    sx, sy = dw / w, dh / h
+    panels = list(_SCENE["panels"].items())
     lut = _GLOW_LUT
     noise = _NOISE_TILE
     # per-column precompute: base-gradient t part + glow dx^2
-    col_t = [((px + 0.5) * sx) / DESIGN_W * 0.5 for px in range(w)]
-    col_g1 = [(((px + 0.5) * sx - 1160) / 780.0) ** 2 for px in range(w)]
+    col_t = [((px + 0.5) * sx) / dw * 0.5 for px in range(w)]
+    col_g1 = [(((px + 0.5) * sx - (dw - 120)) / 780.0) ** 2 for px in range(w)]
     col_g2 = [(((px + 0.5) * sx + 70) / 680.0) ** 2 for px in range(w)]
     col_x = [(px + 0.5) * sx for px in range(w)]
     body = bytearray(w * h * 3)
     i = 0
     for py in range(h):
         y = (py + 0.5) * sy
-        v = y / DESIGN_H
+        v = y / dh
         gy1 = ((y + 90) / 780.0) ** 2
-        gy2 = ((y - 870) / 680.0) ** 2
-        active = [r for r in panels if r[1] - 2 <= y <= r[3] + 2]
+        gy2 = ((y - (dh + 70)) / 680.0) ** 2
+        active = [(n, r) for n, r in panels if r[1] - 2 <= y <= r[3] + 2]
         nrow = noise[py & 255]
         vt = v * 0.8
         for px in range(w):
@@ -441,7 +470,7 @@ def _scene_bytes(w, h):
                 k = lut[int(d2 * 1024)] * 0.55
                 r_ += (122 - r_) * k; g_ += (77 - g_) * k
                 b_ += (20 - b_) * k
-            for rect in active:
+            for _name, rect in active:
                 if rect[0] - 2 <= x <= rect[2] + 2:
                     if rect[0] + 2 < x < rect[2] - 2 and \
                             rect[1] + 18 < y < rect[3] - 22 and \
@@ -458,7 +487,7 @@ def _scene_bytes(w, h):
                         b_ += (216 - b_) * k
                         r_ += (10 - r_) * 0.10; g_ += (8 - g_) * 0.10
                         b_ += (14 - b_) * 0.10
-                        if rect[1] == 516:
+                        if _name == "log":
                             r_ += (51 - r_) * 0.62
                             g_ += (41 - g_) * 0.62
                             b_ += (29 - b_) * 0.62
@@ -655,7 +684,7 @@ def gui() -> int:
     except Exception:
         pass
     root.title("PS3Native — PS3 games, native on iPhone")
-    root.geometry("1280x800")
+    root.geometry(os.environ.get("PS3NATIVE_GEOMETRY", "1280x800"))
     root.minsize(1040, 650)
     root.configure(bg="#0a0a10")
 
@@ -671,7 +700,8 @@ def gui() -> int:
     busy = threading.Lock()
     pulse = {"on": True}
     state = {"busy": False, "status": "Ready", "tools": None,
-             "scale": 1.0, "ox": 0.0, "oy": 0.0, "size": (0, 0)}
+             "scale": 1.0, "ox": 0.0, "oy": 0.0, "size": (0, 0),
+             "dw": 1280.0, "dh": 800.0, "panels": PANELS}
     images: dict = {}   # keep PhotoImage references alive
 
     canvas = tk.Canvas(root, bg="#0a0a10", highlightthickness=0)
@@ -729,13 +759,13 @@ def gui() -> int:
         """Capsule bitmap blended over the scene at design dx,dy."""
         s = state["scale"]
         pw, ph = max(8, round(w * s)), max(8, round(h * s))
-        img = images.get((key, pw, ph))
+        img = images.get((key, pw, ph, round(state["dw"])))
         if img is None:
             def bg_fn(px, py):
                 return scene_colour(dx + px / s, dy + py / s)
             img = tk.PhotoImage(
                 data=pill_ppm(pw, ph, fill, edge, bg_fn, sheen))
-            images[(key, pw, ph)] = img
+            images[(key, pw, ph, round(state["dw"]))] = img
         return img
 
     def draw_button(tag, dx, dy, w, h, label, primary, command):
@@ -798,19 +828,20 @@ def gui() -> int:
             dy = 140 + i * 27
             s = state["scale"]
             size = max(14, round(27 * s))
-            key = ("node", st, i, pulse["on"], size)
+            key = ("node", st, i, pulse["on"], size, round(state["dw"]))
             img = images.get(key)
             if img is None:
-                def bg_fn(px, py, dy=dy, s=s):
-                    return scene_colour(800 + px / s, dy - 13 + py / s)
+                nx = state["panels"]["pipe"][0] + 38
+                def bg_fn(px, py, dy=dy, s=s, nx=nx):
+                    return scene_colour(nx + px / s, dy - 13 + py / s)
                 img = tk.PhotoImage(data=node_ppm(
                     st, i, pulse["on"], size=size, bg=bg_fn))
                 images[key] = img
-            canvas.create_image(X(800), Y(dy), image=img,
+            canvas.create_image(X(state["panels"]["pipe"][0] + 38), Y(dy), image=img,
                                 anchor="center", tags="tracker")
             suffix = " — parallel" if stage == "compile" and \
                 st == "active" else ""
-            text(832, dy, STAGE_LABELS[stage] + suffix,
+            text(state["panels"]["pipe"][0] + 70, dy, STAGE_LABELS[stage] + suffix,
                  F(16, "bold" if st in ("active", "blocked")
                    else "normal"),
                  TEXT if st in ("done", "active") else
@@ -836,9 +867,9 @@ def gui() -> int:
                     by_name.get("lld", (False,))[0]
             else:
                 ok = False
-            text(800, dy, label, F(15), "#e8e2d2", anchor="w",
+            text(state["panels"]["pipe"][0] + 38, dy, label, F(15), "#e8e2d2", anchor="w",
                  tag="tools")
-            text(1200, dy, "● ready" if ok else "○ missing", F(14),
+            text(state["dw"] - 80, dy, "● ready" if ok else "○ missing", F(14),
                  GREEN if ok else RED, anchor="e", tag="tools")
 
     def layout():
@@ -846,14 +877,16 @@ def gui() -> int:
         if w < 100 or h < 100 or (w, h) == state["size"]:
             return
         state["size"] = (w, h)
-        s = min(w / DESIGN_W, h / DESIGN_H)
+        s, dw_d, dh_d, panels = compute_layout(w, h)
         state["scale"] = s
-        state["ox"] = (w - DESIGN_W * s) / 2
-        state["oy"] = (h - DESIGN_H * s) / 2
+        state["ox"] = state["oy"] = 0.0   # fill window, no letterbox
+        state["dw"], state["dh"] = dw_d, dh_d
+        state["panels"] = panels
+        _SCENE.update(w=dw_d, h=dh_d, panels=panels)
         canvas.delete("all")
         # scene at half resolution, zoomed 2x: glow/gradient stay
         # smooth, render ~4x faster; disk-cached for instant relaunch
-        dw, dh = round(DESIGN_W * s), round(DESIGN_H * s)
+        dw, dh = w, h
         img = images.get(("scene", dw, dh))
         if img is None:
             hw, hh = max(1, (dw + 1) // 2), max(1, (dh + 1) // 2)
@@ -861,12 +894,12 @@ def gui() -> int:
             if dw > hw:
                 img = img.zoom(2, 2)
             images[("scene", dw, dh)] = img
-        canvas.create_image(state["ox"], state["oy"], image=img,
+        canvas.create_image(0, 0, image=img,
                             anchor="nw")
         # header
         text(42, 30, "PS3", F(26, "bold"), ACCENT)
         text(108, 30, "N A T I V E", F(26, family=light), TEXT)
-        text(1238, 44, "sign externally  •  no Apple ID inside",
+        text(state["dw"] - 42, 44, "sign externally  •  no Apple ID inside",
              F(13), "#b8b0a0", anchor="e")
         # hero
         text(80, 122, "PS3  →  NATIVE iOS ENGINE", F(13, "bold"),
@@ -893,11 +926,12 @@ def gui() -> int:
         draw_button("inspect", 428, 420, 220, 64, "Inspect ISO",
                     False, do_inspect_iso)
         # pipeline + tools titles
-        text(800, 112, "B U I L D   P I P E L I N E", F(12, "bold"),
+        px = state["panels"]["pipe"][0] + 38
+        text(px, 112, "B U I L D   P I P E L I N E", F(12, "bold"),
              "#c9bfa8", anchor="w")
-        text(800, 372, "T O O L S", F(12, "bold"), "#c9bfa8",
+        text(px, 372, "T O O L S", F(12, "bold"), "#c9bfa8",
              anchor="w")
-        text(1200, 372, "Check tools", F(14, "bold"), ACCENT,
+        text(state["dw"] - 80, 372, "Check tools", F(14, "bold"), ACCENT,
              anchor="e", tag="check")
         clickable("check", lambda: work(do_doctor, "Checking tools…"))
         draw_tracker()
@@ -905,24 +939,25 @@ def gui() -> int:
         # log header + actions
         text(80, 542, "L O G", F(12, "bold"), "#c9bfa8")
         text(150, 542, state["status"], F(13), "#a39a88")
-        text(1200, 542, "Export log", F(15, "bold"), ACCENT,
+        text(state["dw"] - 80, 542, "Export log", F(15, "bold"), ACCENT,
              anchor="e", tag="export")
         clickable("export", export_log)
-        text(1015, 542, "Copy", F(13), "#b8b0a0", anchor="e",
+        text(state["dw"] - 265, 542, "Copy", F(13), "#b8b0a0", anchor="e",
              tag="copy")
         clickable("copy", copy_log, hover_fill=TEXT)
-        text(1070, 542, "Clear", F(13), "#b8b0a0", anchor="e",
+        text(state["dw"] - 210, 542, "Clear", F(13), "#b8b0a0", anchor="e",
              tag="clear")
         clickable("clear", clear_log, hover_fill=TEXT)
-        text(42, 742, "Unsigned guest + data folder out — signing "
+        text(42, state["dh"] - 58, "Unsigned guest + data folder out — signing "
                       "stays in your external app.", F(13), "#8d8574")
         # log widget over panel
+        log_h = state["panels"]["log"][3] - 572 - 18
         canvas.create_window(X(80), Y(572), anchor="nw", window=log,
-                             width=round(1110 * s),
-                             height=round(132 * s))
-        canvas.create_window(X(1196), Y(572), anchor="nw",
+                             width=round((state["dw"] - 170) * s),
+                             height=round(log_h * s))
+        canvas.create_window(X(state["dw"] - 84), Y(572), anchor="nw",
                              window=scroll, width=8,
-                             height=round(132 * s))
+                             height=round(log_h * s))
         log.configure(font=(mono, -max(10, round(14 * s))))
 
     resize_job = {"id": None}

@@ -213,3 +213,16 @@ class PerfTests(unittest.TestCase):
         self.assertTrue(ppm.startswith(b"P6\n80 38\n255\n"))
         self.assertEqual(len(ppm),
                          len(b"P6\n80 38\n255\n") + 80 * 38 * 3)
+
+
+class FullscreenLayoutTests(unittest.TestCase):
+    def test_layout_fills_window_no_letterbox(self):
+        for w, h in [(1280, 800), (1600, 900), (1920, 1080),
+                     (1040, 650), (1200, 1000), (2560, 1080)]:
+            scale, dw, dh, panels = app.compute_layout(w, h)
+            self.assertAlmostEqual(dw * scale, w, places=4)
+            self.assertAlmostEqual(dh * scale, h, places=4)
+            # panels anchored to edges, hero/pipe never overlap
+            self.assertEqual(panels["log"][2], dw - 42)
+            self.assertLess(panels["hero"][2], panels["pipe"][0])
+            self.assertGreater(panels["log"][3], panels["log"][1])
