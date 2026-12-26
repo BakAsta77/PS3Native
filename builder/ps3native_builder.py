@@ -23,6 +23,7 @@ import json
 import platform
 import shutil
 import subprocess
+_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 import struct
 import sys
 from pathlib import Path
@@ -239,7 +240,7 @@ def command_extract_iso(args: argparse.Namespace) -> int:
 
 def _run_stage(name: str, argv: list[str], log_path: Path) -> None:
     with log_path.open('w', encoding='utf-8') as log:
-        result = subprocess.run(argv, stdout=log, stderr=subprocess.STDOUT, check=False)
+        result = subprocess.run(argv, stdout=log, stderr=subprocess.STDOUT, check=False, creationflags=_NO_WINDOW)
     if result.returncode != 0:
         tail = log_path.read_text(encoding='utf-8', errors='ignore')[-4000:]
         raise RuntimeError(f'{name} failed with exit {result.returncode}:\n{tail}')

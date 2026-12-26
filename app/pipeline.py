@@ -17,6 +17,7 @@ import json
 import os
 import shutil
 import subprocess
+_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 import sys
 import time
 from pathlib import Path
@@ -196,7 +197,7 @@ def build_game(iso: Path, profile_path: Path, work_dir: Path,
             log(f"[decrypt] running {decryptor.name} via node…")
             proc = subprocess.run(
                 [node, str(decryptor), str(usrdir / "EBOOT.BIN"), str(elf)],
-                capture_output=True, text=True)
+                capture_output=True, text=True, creationflags=_NO_WINDOW)
             if proc.returncode != 0 or not elf.is_file():
                 raise PipelineBlocked(
                     "SELF decryption failed:\n"

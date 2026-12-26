@@ -15,6 +15,7 @@ import json
 import re
 import shutil
 import subprocess
+_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 import sys
 import threading
 from pathlib import Path
@@ -136,7 +137,7 @@ def tool_status() -> list[tuple[str, bool, str]]:
         try:
             node_ver = subprocess.run(
                 [node, "--version"], capture_output=True, text=True,
-                timeout=5).stdout.strip()
+                timeout=5, creationflags=_NO_WINDOW).stdout.strip()
         except Exception:
             node_ver = ""
     return [

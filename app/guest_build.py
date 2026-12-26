@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import shutil
 import subprocess
+_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 import sys
 from pathlib import Path
 
@@ -47,7 +48,7 @@ def doctor() -> dict:
 
 def _run(argv: list[str], log) -> None:
     log("$ " + " ".join(argv))
-    proc = subprocess.run(argv, capture_output=True, text=True)
+    proc = subprocess.run(argv, capture_output=True, text=True, creationflags=_NO_WINDOW)
     if proc.returncode != 0:
         tail = (proc.stderr or proc.stdout or "").strip()[-4000:]
         raise RuntimeError(
