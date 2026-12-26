@@ -49,7 +49,7 @@ First proof title: **Bakugan: Battle Brawlers BLES00758** (Europe). See `profile
 - IPA + data output layout and install manifest
 - Native C core proof for big-endian guest memory and synthetic PPU/SPU DMA/mailbox behavior
 - iOS app template kept under `templates/ios-app/` for generated per-game IPAs
-- Desktop CI matrix for Windows, Linux, and macOS builder tests
+- Desktop CI matrix for Windows and Linux builder tests
 
 Not implemented yet: real EBOOT/PRX extraction, PPU/SPU lifting integration, ARM64 guest compilation, and final IPA packaging. No retail PS3 game runs yet.
 

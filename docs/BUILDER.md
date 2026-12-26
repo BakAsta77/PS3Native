@@ -29,7 +29,7 @@ The builder must report which packaging route is available instead of silently p
 
 ## Phase 0 exit proof
 
-- Builder CLI runs on Windows, Linux, and macOS CI.
+- Builder CLI runs on Windows and Linux CI.
 - Synthetic profile/game inspection verifies exact hashes.
 - Output layout contains manifest, install instructions, and data folder.
 - Synthetic PPU/SPU core test passes.
