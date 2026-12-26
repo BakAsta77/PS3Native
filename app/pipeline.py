@@ -904,6 +904,64 @@ def _write_if_changed(path: Path, text: str) -> None:
         path.write_text(text, encoding="utf-8")
 
 
+def patched_sys_fs_text(original: str, source_dir: Path) -> str:
+    """sys_fs.c with case-insensitive resolution hooked into
+    ps3_vfs_ps3game_fallback -- the one function all three path
+    translators (sys_fs, cellFs, ppu_fs) call last.  Disc trees
+    carry uppercase names (D00.BIN, *.PAST); titles open lowercase
+    (d00.bin); iOS container APFS is case-sensitive, so without
+    this the archive open fails ENOENT and the title clear-blacks
+    with draws=0.  Relative quote-includes are made absolute so the
+    patched copy can live in the private lift dir."""
+    anchor = "void ps3_vfs_ps3game_fallback(char* path, size_t cap)\n{"
+    if anchor not in original:
+        raise PipelineBlocked(
+            "ps3recomp sys_fs.c changed shape (fallback anchor "
+            "missing); case-insensitive path patch needs updating "
+            "before building, refusing to build a guest that "
+            "cannot open lowercase paths on iOS.")
+    text = original.replace(
+        anchor,
+        "static void ps3_vfs_ps3game_fallback_orig"
+        "(char* path, size_t cap)\n{", 1)
+    def absolutise(match):
+        inc = match.group(1)
+        if inc.startswith(("/", ".")):
+            return f'#include "{(source_dir / inc).resolve()}"'
+        return match.group(0)
+    text = re.sub(r'#include\s+"([^"]+)"', absolutise, text)
+    text = ("extern int ps3native_case_resolve(char* path, "
+            "unsigned long cap);\n"
+            "void ps3_vfs_ps3game_fallback(char* path, "
+            "unsigned long cap);\n" + text)
+    text += """
+/* PS3Native: after upstream layout fallbacks, resolve casing. */
+void ps3_vfs_ps3game_fallback(char* path, size_t cap)
+{
+    struct stat st;
+    ps3_vfs_ps3game_fallback_orig(path, cap);
+    if (path && *path && stat(path, &st) != 0)
+        ps3native_case_resolve(path, cap);
+}
+"""
+    return text
+
+
+def _patched_sys_fs(tools_root: Path, lift_dir: Path) -> Path:
+    src = tools_root / "runtime" / "syscalls" / "sys_fs.c"
+    if not src.is_file():
+        raise PipelineBlocked(
+            f"ps3recomp runtime/syscalls/sys_fs.c missing under "
+            f"{tools_root}; bundle the pinned ps3recomp checkout, "
+            "then run Build again.")
+    out = lift_dir / "ps3native_sys_fs.c"
+    _write_if_changed(
+        out, patched_sys_fs_text(
+            src.read_text(encoding="utf-8", errors="replace"),
+            src.parent))
+    return out
+
+
 def _guest_sources(recompiled: Path, spu_dir: Path, lift_dir: Path,
                    title_id: str = "BLES00758") -> list[Path]:
     """All guest sources: PPU chunks + HLE NIDs + lifted SPU images
@@ -1074,6 +1132,9 @@ def build_game(iso: Path, profile_path: Path, work_dir: Path,
             "app/tools/ps3recomp or set PS3NATIVE_PS3RECOMP, then run "
             "Build again — completed stages will be skipped.")
     runtime_srcs = runtime_link.runtime_sources(tools_root)
+    patched_fs = _patched_sys_fs(tools_root, lift_dir)
+    runtime_srcs = [patched_fs if src.name == "sys_fs.c" else src
+                    for src in runtime_srcs]
     sdl_shim = APP_DIR / "stubs" / "sdl_shim.c"
     all_sources = sources + runtime_srcs + ([sdl_shim] if sdl_shim.is_file() else [])
     newest_src = max(s.stat().st_mtime for s in all_sources)
@@ -1081,6 +1142,8 @@ def build_game(iso: Path, profile_path: Path, work_dir: Path,
         f"{s.name}:{s.stat().st_size}" for s in all_sources)
     # Generated halt stubs: same stub count = same size even if the
     # missing set changed, so cover content, not just name:size.
+    src_fingerprint += "|sysfs:" + hashlib.sha256(
+        patched_fs.read_bytes()).hexdigest()
     halt = lift_dir / "ps3native_halt_stubs.cpp"
     if halt.is_file():
         src_fingerprint += "|halt:" + hashlib.sha256(

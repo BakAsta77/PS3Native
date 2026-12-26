@@ -427,18 +427,19 @@ struct ContentView: View {
 
             if guest.status == .running,
                settingsStore.settings.controlMode == .touch {
+                // HUD stays inside the safe area (notch/home
+                // indicator); only the game frame is edge-to-edge.
                 TouchHUDView(bridge: guest.bridge,
                              accent: gameInfo.info.accentColor)
-                    .ignoresSafeArea()
             }
 
-            // FPS/CPU/GPU pill, top centre (HUD A), between
-            // SELECT/START (left of centre) and the gear (right).
+            // FPS/CPU/GPU pill alone top centre (HUD A spread:
+            // shoulders in corners, SELECT/START bottom centre).
             if guest.status == .running,
                settingsStore.settings.showPerfOverlay {
                 VStack {
                     PerfOverlayView()
-                        .padding(.top, 10)
+                        .padding(.top, 8)
                     Spacer()
                 }
             }
@@ -446,8 +447,8 @@ struct ContentView: View {
             // Exit/settings, top corner, above the HUD. Returning
             // to the launcher does NOT stop the guest: it keeps
             // running and Play becomes Resume.
-            // Gear top-centre, right of SELECT/START, clear of
-            // the R2/R1 pill column in the top-right corner.
+            // Gear below the right shoulder pills, clear of the
+            // stats pill and the face diamond.
             VStack {
                 HStack {
                     Spacer()
@@ -459,9 +460,9 @@ struct ContentView: View {
                         }
                     } label: {
                         Image(systemName: "gearshape.fill")
-                            .font(.system(size: 24, weight: .semibold))
+                            .font(.system(size: 19, weight: .semibold))
                             .foregroundStyle(.white)
-                            .frame(width: 58, height: 58)
+                            .frame(width: 44, height: 44)
                             .background {
                                 Circle().fill(Color.white.opacity(0.10))
                                 Circle().stroke(
@@ -482,8 +483,8 @@ struct ContentView: View {
                 }
                 Spacer()
             }
-            .padding(.top, 8)
-            .padding(.trailing, 210)
+            .padding(.top, 62)
+            .padding(.trailing, 18)
 
             // Small boot-status pill, bottom centre, clear of the
             // sticks. GuestLoader publishes bootStatusText while
@@ -499,7 +500,7 @@ struct ContentView: View {
                         .frame(minHeight: 28)
                         .background(Color.black.opacity(0.55),
                                     in: Capsule())
-                        .padding(.bottom, 14)
+                        .padding(.bottom, 58)
                 }
                 .allowsHitTesting(false)
             }

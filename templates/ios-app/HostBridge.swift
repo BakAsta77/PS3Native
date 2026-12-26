@@ -467,87 +467,90 @@ struct TouchHUDView: View {
     /// (from the game's ICON0) varies per title.
     var accent: Color = .white
 
-    /// HUD A (approved mockup 2026-12-26): L1/L2 + R1/R2 glass
-    /// pills side-by-side in the top corners, SELECT/START small
-    /// left of centre (stats pill owns top centre, gear right of
-    /// it — both in ContentView), big glass d-pad disc bottom-left
-    /// with the left stick beside it, face diamond right with the
-    /// right stick below-left of it. Sizes scale down on short
-    /// landscape heights so nothing overlaps.
+    /// HUD A (approved mockup 2026-12-26), spread layout:
+    /// L1/L2 + R1/R2 small glass pills in the top corners only,
+    /// stats pill alone top centre, gear below the right
+    /// shoulders (ContentView), SELECT/START far apart bottom
+    /// centre, d-pad disc bottom-left with a clear gap to the
+    /// left stick, face diamond right with a clear gap to the
+    /// right stick. Caller keeps the HUD inside the safe area;
+    /// margins here are extra breathing room, not insets.
+    /// Sizes scale down on short landscape heights.
     var body: some View {
         GeometryReader { geo in
             let w = geo.size.width
             let h = geo.size.height
-            let li = max(geo.safeAreaInsets.leading, 14)
-            let ri = max(geo.safeAreaInsets.trailing, 14)
-            let ti = max(geo.safeAreaInsets.top, 10)
-            let scale = min(1.0, max(0.78, h / 430))
+            let li: CGFloat = 10
+            let ri: CGFloat = 10
+            let ti: CGFloat = 8
+            let scale = min(1.0, max(0.72, min(h / 430, w / 844)))
             ZStack {
                 // Shoulder pills side-by-side, top corners (mockup).
-                HStack(spacing: 10) {
+                HStack(spacing: 8) {
                     hudButton("L1", .leftShoulder, kind: .pill, tint: accent)
                     hudButton("L2", .a, kind: .pill, tint: accent, trigger: .left)
                 }
                 .scaleEffect(scale)
-                .position(x: li + 86 * scale, y: ti + 34 * scale)
+                .position(x: li + 74 * scale, y: ti + 25 * scale)
 
-                HStack(spacing: 10) {
+                HStack(spacing: 8) {
                     hudButton("R1", .rightShoulder, kind: .pill, tint: accent)
                     hudButton("R2", .a, kind: .pill, tint: accent, trigger: .right)
                 }
                 .scaleEffect(scale)
-                .position(x: w - ri - 86 * scale, y: ti + 34 * scale)
+                .position(x: w - ri - 74 * scale, y: ti + 25 * scale)
 
-                // SELECT / START small, left of the stats pill.
-                HStack(spacing: 10) {
+                // SELECT / START bottom centre, far apart, clear
+                // of both sticks and the top stats pill.
+                HStack(spacing: 28) {
                     hudButton("SELECT", .back, kind: .small, tint: accent)
                     hudButton("START", .start, kind: .small, tint: accent)
                 }
                 .scaleEffect(scale)
-                .position(x: w / 2 - 205 * scale, y: ti + 24 * scale)
+                .position(x: w / 2, y: h - 30 * scale)
 
                 // D-pad: big glass disc + cross, bottom-left.
                 ZStack {
-                    glassDisc(diameter: 150)
-                    hudButton("\u{25B2}", .dpadUp, kind: .dpad).offset(y: -46)
-                    hudButton("\u{25BC}", .dpadDown, kind: .dpad).offset(y: 46)
-                    hudButton("\u{25C0}", .dpadLeft, kind: .dpad).offset(x: -46)
-                    hudButton("\u{25B6}", .dpadRight, kind: .dpad).offset(x: 46)
+                    glassDisc(diameter: 132)
+                    hudButton("\u{25B2}", .dpadUp, kind: .dpad).offset(y: -40)
+                    hudButton("\u{25BC}", .dpadDown, kind: .dpad).offset(y: 40)
+                    hudButton("\u{25C0}", .dpadLeft, kind: .dpad).offset(x: -40)
+                    hudButton("\u{25B6}", .dpadRight, kind: .dpad).offset(x: 40)
                     RoundedRectangle(cornerRadius: 6)
                         .fill(Color.white.opacity(0.14))
                         .frame(width: 30, height: 30)
                         .allowsHitTesting(false)
                 }
                 .scaleEffect(scale)
-                .position(x: li + 88 * scale, y: h - 104 * scale)
+                .position(x: li + 70 * scale, y: h - 86 * scale)
 
-                JoystickView(label: "L", diameter: 132 * scale) { x, y in
+                JoystickView(label: "L", diameter: 118 * scale) { x, y in
                     bridge.touchLeftStick = (x, y)
                 }
-                .position(x: li + 242 * scale, y: h - 92 * scale)
+                .position(x: li + 222 * scale, y: h - 80 * scale)
 
-                JoystickView(label: "R", diameter: 124 * scale) { x, y in
+                JoystickView(label: "R", diameter: 112 * scale) { x, y in
                     bridge.touchRightStick = (x, y)
                 }
-                .position(x: w - ri - 238 * scale, y: h - 88 * scale)
+                .position(x: w - ri - 234 * scale, y: h - 76 * scale)
 
                 // Face diamond: glassy circles, coloured symbols.
                 ZStack {
                     hudButton("\u{25B3}", .y, kind: .face,
                               tint: Color(red: 0.35, green: 0.95, blue: 0.55))
-                        .offset(y: -56)
+                        .offset(y: -50)
                     hudButton("\u{25CB}", .b, kind: .face,
                               tint: Color(red: 1.0, green: 0.42, blue: 0.42))
-                        .offset(x: 56)
+                        .offset(x: 50)
                     hudButton("\u{00D7}", .a, kind: .face,
                               tint: Color(red: 0.45, green: 0.65, blue: 1.0))
-                        .offset(y: 56)
+                        .offset(y: 50)
                     hudButton("\u{25A1}", .x, kind: .face,
                               tint: Color(red: 1.0, green: 0.55, blue: 0.85))
-                        .offset(x: -56)
+                        .offset(x: -50)
                 }
                 .scaleEffect(scale)
-                .position(x: w - ri - 92 * scale, y: h - 148 * scale)
+                .position(x: w - ri - 74 * scale, y: h - 132 * scale)
             }
         }
     }
@@ -608,10 +611,10 @@ private struct HUDButton: View {
 
     private var size: CGSize {
         switch kind {
-        case .pill: return CGSize(width: 82, height: 48)
-        case .small: return CGSize(width: 80, height: 36)
-        case .dpad: return CGSize(width: 48, height: 48)
-        case .face: return CGSize(width: 62, height: 62)
+        case .pill: return CGSize(width: 70, height: 42)
+        case .small: return CGSize(width: 64, height: 32)
+        case .dpad: return CGSize(width: 44, height: 44)
+        case .face: return CGSize(width: 56, height: 56)
         }
     }
     private var isCircle: Bool { kind == .face || kind == .dpad }

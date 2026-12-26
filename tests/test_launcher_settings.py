@@ -201,7 +201,7 @@ class LauncherSettingsContractTests(unittest.TestCase):
         # The 28pt boot pill is non-interactive overlay text.
         interactive = [h for h in heights if h != 28]
         self.assertTrue(all(h >= 44 for h in interactive), heights)
-        self.assertIn("frame(width: 58, height: 58)",
+        self.assertIn("frame(width: 44, height: 44)",
                       self.content)  # gear exit, HUD A glass circle >=44
 
     def test_braces_balanced(self):

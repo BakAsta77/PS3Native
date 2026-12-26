@@ -88,6 +88,11 @@ def make_fake_ps3recomp(root: Path) -> Path:
         f = root / rel
         f.parent.mkdir(parents=True, exist_ok=True)
         f.write_text("int fake_runtime_%s;" % f.stem.replace("-", "_"))
+    sys_fs = root / "runtime" / "syscalls" / "sys_fs.c"
+    sys_fs.write_text(
+        "#include <stddef.h>\n#include <sys/stat.h>\n"
+        "void ps3_vfs_ps3game_fallback(char* path, size_t cap)\n"
+        "{ (void)path; (void)cap; }\n")
     return root
 
 

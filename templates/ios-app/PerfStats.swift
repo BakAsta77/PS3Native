@@ -10,9 +10,12 @@ import SwiftUI
 /// - FPS: guest present-counter delta per second (frames the
 ///   guest actually published), falling back to guest flip delta
 ///   when the present ABI is absent.
-/// - CPU: this process's user+system CPU time (mach task_info)
-///   delta over wall time, as % of ONE core (multithreaded guest
-///   can exceed 100%).
+/// - CPU: this process's user+system CPU time (getrusage
+///   RUSAGE_SELF) delta over wall time, as % of ONE core
+///   (multithreaded guest can exceed 100%). NOT mach
+///   task_info: mach_task_basic_info user/system times are
+///   not maintained on iOS and read back zero, which pinned
+///   the pill at CPU 0% while the guest was running.
 /// - GPU: measured Metal command-buffer GPU time of the shell's
 ///   present/blit pass (gpuEndTime-gpuStartTime), in ms. The
 ///   guest renderer is CPU software today, so this is the blit
@@ -104,24 +107,14 @@ final class PerfStats: ObservableObject {
             : presentEMA * 0.85 + milliseconds * 0.15
     }
 
-    /// Process user+system CPU seconds via mach task_info.
+    /// Process user+system CPU seconds via getrusage.
     static func processCPUSeconds() -> Double? {
-        var info = mach_task_basic_info()
-        var count = mach_msg_type_number_t(
-            MemoryLayout<mach_task_basic_info>.size
-            / MemoryLayout<integer_t>.size)
-        let kr = withUnsafeMutablePointer(to: &info) { ptr in
-            ptr.withMemoryRebound(to: integer_t.self,
-                                  capacity: Int(count)) { raw in
-                task_info(mach_task_self_, task_flavor_t(MACH_TASK_BASIC_INFO),
-                          raw, &count)
-            }
+        var usage = rusage()
+        guard getrusage(RUSAGE_SELF, &usage) == 0 else { return nil }
+        func seconds(_ t: timeval) -> Double {
+            Double(t.tv_sec) + Double(t.tv_usec) / 1_000_000
         }
-        guard kr == KERN_SUCCESS else { return nil }
-        func seconds(_ t: time_value_t) -> Double {
-            Double(t.seconds) + Double(t.microseconds) / 1_000_000
-        }
-        return seconds(info.user_time) + seconds(info.system_time)
+        return seconds(usage.ru_utime) + seconds(usage.ru_stime)
     }
 }
 
@@ -130,7 +123,7 @@ struct PerfOverlayView: View {
     @ObservedObject var stats: PerfStats = .shared
 
     var body: some View {
-        HStack(spacing: 10) {
+        HStack(spacing: 7) {
             stat("FPS", String(format: "%.0f", stats.fps))
             divider
             stat("CPU", String(format: "%.0f%%", stats.cpuPercent))
@@ -139,8 +132,8 @@ struct PerfOverlayView: View {
             // iOS has no public GPU utilization counter.
             stat("GPU", String(format: "%.1fms", stats.gpuMilliseconds))
         }
-        .padding(.horizontal, 14)
-        .frame(minHeight: 34)
+        .padding(.horizontal, 10)
+        .frame(minHeight: 30)
         .background {
             Capsule().fill(Color.black.opacity(0.45))
             Capsule().stroke(
@@ -169,7 +162,7 @@ struct PerfOverlayView: View {
                 .font(.caption2.weight(.bold))
                 .foregroundStyle(.white.opacity(0.6))
             Text(value)
-                .font(.footnote.weight(.bold).monospacedDigit())
+                .font(.caption.weight(.bold).monospacedDigit())
                 .foregroundStyle(.white)
         }
     }

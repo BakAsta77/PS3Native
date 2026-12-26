@@ -115,6 +115,12 @@ STUB_INCLUDE_DIR = APP_DIR / "stubs" / "include"
 # only has to call ps3native_present_init/frame (guest_present.h).
 PRESENT_SOURCE = APP_DIR / "guest_present.c"
 
+# Our case-insensitive path resolver (app/guest_casefs.c/.h): disc
+# trees carry uppercase names (D00.BIN), titles open lowercase
+# (d00.bin), iOS container APFS is case-sensitive.  Hooked from the
+# pipeline-patched sys_fs.c fallback all three translators call.
+CASEFS_SOURCE = APP_DIR / "guest_casefs.c"
+
 # HLE library directories, in upstream CMake order.
 HLE_LIB_DIRS = (
     "system", "filesystem", "input", "audio", "video", "network",
@@ -253,9 +259,12 @@ def runtime_sources(tools_root: Path) -> list[Path]:
     if not PRESENT_SOURCE.is_file():
         raise FileNotFoundError(
             f"present backend missing: {PRESENT_SOURCE}")
+    if not CASEFS_SOURCE.is_file():
+        raise FileNotFoundError(
+            f"casefs resolver missing: {CASEFS_SOURCE}")
     return [root / rel
             for rel in sorted(selected, key=lambda p: p.as_posix())] \
-        + [PRESENT_SOURCE]
+        + [PRESENT_SOURCE, CASEFS_SOURCE]
 
 
 def runtime_sources_with_shim(tools_root: Path) -> list[Path]:
