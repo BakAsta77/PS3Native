@@ -276,6 +276,7 @@ def build_game(iso: Path, profile_path: Path, work_dir: Path,
         if tools_root:
             include_dirs = [d for d in (tools_root / "runtime" / "ppu",
                                         tools_root / "runtime",
+                                        tools_root / "runtime" / "spu",
                                         tools_root / "include")
                             if d.is_dir()]
         log(f"[compile] {len(sources)} source(s), parallel -O1…")

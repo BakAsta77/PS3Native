@@ -146,7 +146,8 @@ def compile_guest(sources: list[Path], out_dylib: Path,
         stamp = json.loads(stamp_path.read_text(encoding="utf-8"))
     except Exception:
         stamp = {}
-    entries = stamp.get("entries", {}) if stamp.get("flags") == flags else {}
+    core_flags = [f for f in flags if not f.startswith("-I")]
+    entries = stamp.get("entries", {}) if [f for f in stamp.get("flags", []) if not f.startswith("-I")] == core_flags else {}
 
     plan = []  # (index, src, obj, cached)
     for index, src in enumerate(sources):
