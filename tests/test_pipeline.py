@@ -134,3 +134,29 @@ class PipelineTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class GuestSourcesTests(unittest.TestCase):
+    def test_spu_subfolder_sources_and_entry_shim(self):
+        import pipeline
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "recompiled").mkdir()
+            (root / "recompiled" / "ppu_recomp_000.cpp").write_text("int a;")
+            (root / "recompiled" / "ppu_hle_nids.cpp").write_text("int b;")
+            spu = root / "spu" / "spu_0000_at_0063C400"
+            spu.mkdir(parents=True)
+            (spu / "spu_recomp.c").write_text("int c;")
+            (root / "spu" / "spu_workloads.c").write_text("int d;")
+            srcs = pipeline._guest_sources(
+                root / "recompiled", root / "spu", root)
+            names = [s.name for s in srcs]
+            self.assertEqual(names, ["ppu_recomp_000.cpp", "ppu_hle_nids.cpp",
+                                     "spu_recomp.c", "spu_workloads.c",
+                                     "ps3native_entry.c"])
+            shim = srcs[-1].read_text(encoding="utf-8")
+            self.assertIn("ps3native_guest_entry", shim)
+            # second call does not rewrite shim (mtime stable for cache)
+            mtime = srcs[-1].stat().st_mtime
+            pipeline._guest_sources(root / "recompiled", root / "spu", root)
+            self.assertEqual(srcs[-1].stat().st_mtime, mtime)

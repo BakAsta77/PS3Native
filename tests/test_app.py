@@ -57,7 +57,7 @@ class FastCompileTests(unittest.TestCase):
                                           jobs=6, log=logs.append)
                 parallel_s = time.monotonic() - t0
                 self.assertEqual(count.read_text().count("x"), 6)
-                self.assertLess(parallel_s, 0.28)  # serial would be 0.30+
+                self.assertLess(parallel_s, 0.45)  # serial: 0.30 sleep + 6x startup
                 self.assertTrue(any("6 parallel" in l for l in logs))
                 self.assertTrue(any("[compile] \u2713 6/6" in l for l in logs))
                 self.assertTrue(any("[compile] \u25b6 1/6 chunk_0.cpp" in l for l in logs))

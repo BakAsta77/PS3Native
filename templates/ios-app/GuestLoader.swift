@@ -66,10 +66,13 @@ final class GuestLoader: ObservableObject {
         }
 
         appendLog("dlopen \(url.lastPathComponent) ...")
-        // RTLD_NOW so unresolved guest imports fail here with a readable
-        // dlerror instead of at first call. RTLD_LOCAL keeps guest
-        // symbols out of the shell's global namespace.
-        guard let opened = dlopen(url.path, RTLD_NOW | RTLD_LOCAL) else {
+        // RTLD_LAZY: guest imports runtime symbols (vm_*, cell*, HLE)
+        // resolved by dynamic_lookup from the shell runtime. RTLD_NOW
+        // would refuse to load until every runtime symbol exists in
+        // the shell; LAZY loads now and only fails if an unresolved
+        // symbol is actually called. RTLD_LOCAL keeps guest symbols
+        // out of the shell's global namespace.
+        guard let opened = dlopen(url.path, RTLD_LAZY | RTLD_LOCAL) else {
             let why = Self.lastDlError()
             status = .failed(why)
             appendLog("dlopen failed: \(why)")

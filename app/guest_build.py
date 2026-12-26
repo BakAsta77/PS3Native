@@ -134,13 +134,10 @@ def compile_guest(sources: list[Path], out_dylib: Path,
     # check on real PPU/SPU chunks); -w silences warning spam.
     flags = ["-target", f"arm64-apple-ios{min_ios}", opt,
              "-fno-exceptions", "-fno-rtti", "-w", *includes]
-    # Headers stamp: newest mtime across include dirs invalidates cache.
-    header_stamp = 0.0
-    for d in [APP_DIR / "stubs" / "include", *(include_dirs or [])]:
-        if Path(d).is_dir():
-            for h in Path(d).rglob("*"):
-                if h.is_file():
-                    header_stamp = max(header_stamp, h.stat().st_mtime)
+    # NOTE: no header-mtime cache invalidation. Fresh zip extraction
+    # gives bundled headers new mtimes, which used to invalidate every
+    # cached object and force a full recompile. Source size+mtime in
+    # the stamp entries is the cache key.
     stamp_path = obj_dir / "compile-stamp.json"
     try:
         stamp = json.loads(stamp_path.read_text(encoding="utf-8"))
@@ -156,7 +153,6 @@ def compile_guest(sources: list[Path], out_dylib: Path,
         entry = entries.get(obj.name, {})
         cached = (obj.is_file() and obj.stat().st_size > 0
                   and obj.stat().st_mtime >= st.st_mtime
-                  and obj.stat().st_mtime >= header_stamp
                   and entry.get("size") == st.st_size
                   and entry.get("mtime") == st.st_mtime)
         plan.append((index, Path(src), obj, cached))
