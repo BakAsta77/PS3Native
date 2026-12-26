@@ -30,7 +30,7 @@ struct MetalProofView: UIViewRepresentable {
 
         func configure(device: MTLDevice?) {
             guard let device else {
-                NSLog("[metal] no MTLDevice; proof view disabled")
+                PersistentLog.shared.append("[metal] no MTLDevice; proof view disabled")
                 return
             }
             commandQueue = device.makeCommandQueue()
@@ -77,7 +77,8 @@ struct MetalProofView: UIViewRepresentable {
                 descriptor.colorAttachments[0].pixelFormat = .bgra8Unorm
                 pipeline = try device.makeRenderPipelineState(descriptor: descriptor)
             } catch {
-                NSLog("[metal] pipeline creation failed: %@", String(describing: error))
+                PersistentLog.shared.append(
+                    "[metal] pipeline creation failed: \(error)")
                 pipeline = nil
             }
         }

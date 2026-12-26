@@ -15,6 +15,7 @@ struct ContentView: View {
     @State private var controllerName = "No controller detected"
     @State private var pressedButton = "None"
     @State private var logLines: [String] = ["PS3Native Phase 0 shell launched"]
+    @State private var didLogLaunch = false
 
     private let background = Color(red: 0.035, green: 0.045, blue: 0.06)
     private let panel = Color(red: 0.075, green: 0.09, blue: 0.115)
@@ -54,6 +55,15 @@ struct ContentView: View {
         }
         .preferredColorScheme(.dark)
         .onAppear {
+            if !didLogLaunch {
+                didLogLaunch = true
+                // Creates Documents/ps3native.log (rotating a >5 MB
+                // log from a previous/crashed session to .old) so
+                // the file exists in Files even before PLAY.
+                PersistentLog.shared.startSession()
+                PersistentLog.shared.append(
+                    "PS3Native Phase 0 shell launched")
+            }
             refreshController()
             gameInfo.refresh()
         }
@@ -307,8 +317,10 @@ struct ContentView: View {
     }
 
     private func syncGuestLog() {
+        // Guest lines were already persisted by GuestLoader; mirror
+        // into the UI only, or the file would get every line twice.
         for line in guest.logLines.suffix(4) where logLines.last != line {
-            appendLog(line)
+            appendLog(line, persist: false)
         }
     }
 
@@ -369,7 +381,9 @@ struct ContentView: View {
                 .textSelection(.enabled)
 
             HStack(spacing: 12) {
-                ShareLink(item: logLines.joined(separator: "\n")) {
+                // Share the persistent file itself (shell + guest
+                // output, survives crashes), not just the UI tail.
+                ShareLink(item: PersistentLog.shared.logURL) {
                     Label("Share Log", systemImage: "square.and.arrow.up")
                         .font(.headline.weight(.bold))
                         .frame(maxWidth: .infinity, minHeight: 44)
@@ -378,7 +392,9 @@ struct ContentView: View {
                 .tint(.white)
 
                 Button(role: .destructive) {
-                    logLines = ["Log cleared"]
+                    PersistentLog.shared.clear()
+                    logLines = []
+                    appendLog("Log cleared")
                 } label: {
                     Label("Clear Log", systemImage: "trash")
                         .font(.headline.weight(.bold))
@@ -476,7 +492,10 @@ struct ContentView: View {
         appendLog("Controller check: \(controllerName)")
     }
 
-    private func appendLog(_ line: String) {
+    private func appendLog(_ line: String, persist: Bool = true) {
+        if persist {
+            PersistentLog.shared.append(line)
+        }
         logLines.append(line)
         if logLines.count > 40 {
             logLines.removeFirst(logLines.count - 40)

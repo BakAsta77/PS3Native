@@ -165,6 +165,10 @@ final class GuestLoader: ObservableObject {
         }
         status = .running
         appendLog("PLAY: calling ps3native_guest_entry ...")
+        // Guest printf/HLE/heartbeat output must survive a crash:
+        // point stdout/stderr at Documents/ps3native.log (same file
+        // shell lines append to) before the entry runs.
+        PersistentLog.shared.redirectStandardStreams()
         let fn = entryFn!
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             let code = fn()
@@ -183,6 +187,7 @@ final class GuestLoader: ObservableObject {
             return
         }
         appendLog("calling ps3native_guest_entry ...")
+        PersistentLog.shared.redirectStandardStreams()
         let code = entryFn()
         status = .entryRan(code)
         appendLog("ps3native_guest_entry returned \(code)")
@@ -235,6 +240,9 @@ final class GuestLoader: ObservableObject {
     }
 
     private func appendLog(_ line: String) {
+        // Persist first (append+fsync): if the next thing the guest
+        // does is crash, this line is already on disk.
+        PersistentLog.shared.append(line)
         logLines.append(line)
         if logLines.count > 60 {
             logLines.removeFirst(logLines.count - 60)

@@ -95,7 +95,8 @@ private struct GameMetalView: UIViewRepresentable {
 
         func configure(device: MTLDevice?) {
             guard let device else {
-                NSLog("[present] no MTLDevice; game screen disabled")
+                PersistentLog.shared.append(
+                    "[present] no MTLDevice; game screen disabled")
                 return
             }
             self.device = device
@@ -144,8 +145,8 @@ private struct GameMetalView: UIViewRepresentable {
                 pipeline = try device.makeRenderPipelineState(
                     descriptor: descriptor)
             } catch {
-                NSLog("[present] pipeline creation failed: %@",
-                      String(describing: error))
+                PersistentLog.shared.append(
+                    "[present] pipeline creation failed: \(error)")
                 pipeline = nil
             }
 
@@ -178,17 +179,19 @@ private struct GameMetalView: UIViewRepresentable {
                 descriptor.storageMode = .shared
                 guard TextureFormats.validate(descriptor,
                                               device: device,
-                                              log: { NSLog("[present] %@", $0) }),
+                                              log: { PersistentLog.shared.append("[present] \($0)") }),
                       let texture = device.makeTexture(
                         descriptor: descriptor) else {
-                    NSLog("[present] frame texture allocation failed "
-                          + "%dx%d", frame.width, frame.height)
+                    PersistentLog.shared.append(
+                        "[present] frame texture allocation failed "
+                        + "\(frame.width)x\(frame.height)")
                     return false
                 }
                 frameTexture = texture
                 uploadedCounter = 0
-                NSLog("[present] game screen texture %dx%d bgra8",
-                      frame.width, frame.height)
+                PersistentLog.shared.append(
+                    "[present] game screen texture "
+                    + "\(frame.width)x\(frame.height) bgra8")
             }
             if frame.counter != uploadedCounter, let texture = frameTexture {
                 texture.replace(
@@ -200,8 +203,9 @@ private struct GameMetalView: UIViewRepresentable {
                 uploadedCounter = frame.counter
                 if !loggedFirstFrame || frame.counter % 300 == 0 {
                     loggedFirstFrame = true
-                    NSLog("[present] guest frame %llu uploaded %dx%d",
-                          frame.counter, frame.width, frame.height)
+                    PersistentLog.shared.append(
+                        "[present] guest frame \(frame.counter) "
+                        + "uploaded \(frame.width)x\(frame.height)")
                 }
             }
             return frameTexture != nil

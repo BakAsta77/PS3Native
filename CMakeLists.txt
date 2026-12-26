@@ -18,6 +18,7 @@ if(CMAKE_SYSTEM_NAME STREQUAL "iOS")
         templates/ios-app/GameScreenView.swift
         templates/ios-app/AudioProof.swift
         templates/ios-app/TextureFormats.swift
+        templates/ios-app/PersistentLog.swift
         templates/ios-app/GuestLoader.swift
         templates/ios-app/HostBridge.swift
         templates/ios-app/SettingsStore.swift
