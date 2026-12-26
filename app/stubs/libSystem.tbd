@@ -4,5 +4,5 @@ targets: [ arm64-ios ]
 install-name: '/usr/lib/libSystem.B.dylib'
 exports:
   - targets: [ arm64-ios ]
-    symbols: [ _malloc, _free, _calloc, _realloc, _memcpy, _memmove, _memset, _memcmp, _strlen, _strcmp, _abort, _pthread_create, _pthread_join, _pthread_mutex_lock, _pthread_mutex_unlock, _clock_gettime, _mmap, _munmap ]
+    symbols: [ _malloc, _free, _calloc, _realloc, _memcpy, _memmove, _memset, _memcmp, _strlen, _strcmp, _abort, _pthread_create, _pthread_join, _pthread_mutex_lock, _pthread_mutex_unlock, _clock_gettime, _mmap, _munmap, ___stack_chk_fail, ___stack_chk_guard ]
 ...

@@ -210,7 +210,8 @@ def compile_guest(sources: list[Path], out_dylib: Path,
     argv = ([] if "ld64" in Path(lld).name else ["-flavor", "darwin"])
     argv = [lld, *argv, "-dylib", "-arch", "arm64",
             "-platform_version", "ios", min_ios, min_ios,
-            "-adhoc_codesign", "-install_name", "@rpath/guest.dylib",
+            "-adhoc_codesign", "-undefined", "dynamic_lookup",
+            "-install_name", "@rpath/guest.dylib",
             "-o", str(out_dylib),
             *[str(o) for o in objects],
             *[str(s) for s in STUBS]]
